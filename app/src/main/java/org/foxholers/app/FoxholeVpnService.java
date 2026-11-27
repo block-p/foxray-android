@@ -1,0 +1,329 @@
+package org.foxholers.app;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import android.content.pm.ServiceInfo;
+import org.json.JSONObject;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class FoxholeVpnService extends VpnService {
+    static final String ACTION_CONNECT = "org.foxholers.app.CONNECT";
+    static final String ACTION_DISCONNECT = "org.foxholers.app.DISCONNECT";
+    static final String ACTION_STATE = "org.foxholers.app.VPN_STATE";
+    static final String EXTRA_COUNTRY = "country";
+    static final String EXTRA_COUNTRY_CODE = "country_code";
+    static final String EXTRA_ERROR = "error";
+    private static final String CHANNEL = "vpn_status";
+    private static final int NOTIFICATION_ID = 12;
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private ParcelFileDescriptor tunnel;
+    private volatile boolean stopping;
+    static volatile boolean connected;
+    static volatile boolean starting;
+    static volatile String activeCountry = "";
+    static volatile String activeCountryCode = "";
+    static volatile String activeIp = "";
+    static volatile String activePlace = "";
+    static volatile String activeNetwork = "";
+    static volatile long downloadBytes;
+    static volatile long uploadBytes;
+    static volatile long downloadRate;
+    static volatile long uploadRate;
+    static volatile long activeSinceMillis;
+    private long previousDownloadBytes;
+    private long previousUploadBytes;
+    private long previousTrafficSampleAt;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable monitorEngine = new Runnable() {
+        @Override public void run() {
+            if (!connected || stopping) return;
+            String error;
+            try { error = NativeCore.status(); }
+            catch (Throwable ignored) { error = "The VPN engine stopped unexpectedly."; }
+            if (error != null && !error.isEmpty()) stopConnection(error);
+            else {
+                sampleTraffic();
+                main.postDelayed(this, 1500);
+            }
+        }
+    };
+
+    @Override public void onCreate() {
+        super.onCreate();
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "VPN connection", NotificationManager.IMPORTANCE_LOW));
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_DISCONNECT.equals(action)) {
+            stopConnection(null);
+            return START_NOT_STICKY;
+        }
+        if (!ACTION_CONNECT.equals(action)) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        startAsForeground("Connecting to Firefox VPN…");
+        starting = true;
+        String country = intent.getStringExtra(EXTRA_COUNTRY);
+        worker.execute(() -> connect(country == null ? "fastest" : country));
+        return START_NOT_STICKY;
+    }
+
+    private void connect(String country) {
+        try {
+            if (stopping) return;
+            JSONObject account = AccountVault.load(this);
+            if (account == null || !account.optBoolean("verified")) {
+                stopConnection("Sign in to your Mozilla account first.");
+                return;
+            }
+            SharedPreferences routing = getSharedPreferences("vpn_routing", MODE_PRIVATE);
+            String routingRules = routing.getString("domain_rules", "");
+            String validation = NativeCore.validateRoutingRules(routingRules);
+            if (!"OK".equals(validation)) {
+                stopConnection(validation != null && validation.startsWith("ERR:")
+                    ? validation.substring(4) : "Could not validate routing rules.");
+                return;
+            }
+            Builder builder = new Builder()
+                .setSession("Foxhole VPN")
+                .setMtu(1500)
+                .addAddress("198.18.0.1", 32)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer("198.18.0.2")
+                .addAddress("fdfe:dcba:9876::1", 128)
+                .addRoute("::", 0);
+            for (String line : routingRules.split("\\R")) {
+                String directive = line.split("#", 2)[0].trim();
+                String[] fields = directive.isEmpty() ? new String[0] : directive.split("\\s+");
+                if (fields.length >= 2 && "tun".equals(fields[0]) && "direct".equals(fields[1])) {
+                    if (fields.length != 3) {
+                        stopConnection("Invalid IP split-tunneling rule.");
+                        return;
+                    }
+                    if (Build.VERSION.SDK_INT < 33) {
+                        stopConnection("IP split tunneling requires Android 13 or later.");
+                        return;
+                    }
+                    try {
+                        builder.excludeRoute(parseNetworkPrefix(fields[2]));
+                    } catch (Exception invalidPrefix) {
+                        stopConnection("Invalid IP network in split-tunneling rules.");
+                        return;
+                    }
+                }
+            }
+            if (routing.getBoolean("only_selected_apps", false)) {
+                Set<String> selected = new HashSet<>(routing.getStringSet("selected_apps", Collections.emptySet()));
+                int allowed = 0;
+                for (String packageName : selected) {
+                    if (packageName.equals(getPackageName())) continue;
+                    try {
+                        builder.addAllowedApplication(packageName);
+                        allowed++;
+                    } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
+                }
+                if (allowed == 0) {
+                    stopConnection("Choose at least one installed app for split tunneling.");
+                    return;
+                }
+            } else {
+                builder.addDisallowedApplication(getPackageName());
+            }
+            if (Build.VERSION.SDK_INT >= 29) builder.setBlocking(false);
+            tunnel = builder.establish();
+            if (tunnel == null) {
+                stopConnection("Android did not allow the VPN connection.");
+                return;
+            }
+            String sessionToken = account.optString("sessionToken", "");
+            if (!sessionToken.matches("(?i)[0-9a-f]{64}")) {
+                stopConnection("Sign in to your Mozilla account again.");
+                return;
+            }
+            String result = NativeCore.connect(sessionToken, country, routingRules, tunnel.getFd());
+            sessionToken = "";
+            if (result == null || result.startsWith("ERR:")) {
+                String error = result == null ? "The VPN engine did not respond." : result.substring(4);
+                stopConnection(error);
+                return;
+            }
+            JSONObject status = new JSONObject(result);
+            if (!status.optBoolean("ok")) {
+                stopConnection("The VPN engine could not connect.");
+                return;
+            }
+            String label = status.optString("country", "Connected");
+            connected = true;
+            starting = false;
+            activeCountry = label;
+            activeCountryCode = status.optString("countryCode", "");
+            activeIp = status.optString("ip", "");
+            activePlace = status.optString("place", "");
+            activeNetwork = status.optString("network", "");
+            activeSinceMillis = System.currentTimeMillis();
+            downloadBytes = uploadBytes = downloadRate = uploadRate = 0;
+            previousDownloadBytes = previousUploadBytes = 0;
+            previousTrafficSampleAt = SystemClock.elapsedRealtime();
+            updateNotification("Connected · " + label);
+            broadcast(label, null, activeIp, activePlace, activeNetwork);
+            main.postDelayed(monitorEngine, 1500);
+        } catch (Exception error) {
+            stopConnection("Could not start the VPN. Check the connection and try again.");
+        }
+    }
+
+    private void startAsForeground(String text) {
+        Notification notification = notification(text);
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED);
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
+        }
+    }
+
+    private static android.net.IpPrefix parseNetworkPrefix(String value) throws Exception {
+        String[] parts = value.split("/", -1);
+        if (parts.length != 2) throw new IllegalArgumentException("Missing prefix length");
+        int prefix = Integer.parseInt(parts[1]);
+        java.net.InetAddress address;
+        int maxPrefix;
+        if (parts[0].contains(":")) {
+            if (!parts[0].matches("[0-9A-Fa-f:.]+")) throw new IllegalArgumentException("Invalid IPv6 address");
+            address = java.net.InetAddress.getByName(parts[0]);
+            maxPrefix = 128;
+        } else {
+            if (!parts[0].matches("[0-9.]+")) throw new IllegalArgumentException("Invalid IPv4 address");
+            String[] octets = parts[0].split("\\.", -1);
+            if (octets.length != 4) throw new IllegalArgumentException("Invalid IPv4 address");
+            byte[] bytes = new byte[4];
+            for (int i = 0; i < octets.length; i++) {
+                int octet = Integer.parseInt(octets[i]);
+                if (octet < 0 || octet > 255) throw new IllegalArgumentException("Invalid IPv4 octet");
+                bytes[i] = (byte) octet;
+            }
+            address = java.net.InetAddress.getByAddress(bytes);
+            maxPrefix = 32;
+        }
+        if (prefix < 0 || prefix > maxPrefix) throw new IllegalArgumentException("Invalid prefix length");
+        return new android.net.IpPrefix(address, prefix);
+    }
+
+    private Notification notification(String text) {
+        Intent disconnect = new Intent(this, FoxholeVpnService.class).setAction(ACTION_DISCONNECT);
+        PendingIntent stop = PendingIntent.getService(this, 2, disconnect,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent content = PendingIntent.getActivity(this, 1, open,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_vpn)
+            .setContentTitle("Foxhole VPN")
+            .setContentText(text)
+            .setContentIntent(content)
+            .setOngoing(true)
+            .addAction(new Notification.Action.Builder(null, "Disconnect", stop).build())
+            .build();
+    }
+
+    private void updateNotification(String text) {
+        getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(text));
+    }
+
+    private void stopConnection(String error) {
+        if (stopping) return;
+        stopping = true;
+        worker.execute(() -> {
+            try { NativeCore.disconnect(); } catch (Throwable ignored) {}
+            ParcelFileDescriptor active = tunnel;
+            tunnel = null;
+            if (active != null) try { active.close(); } catch (Exception ignored) {}
+            connected = false;
+            starting = false;
+            activeCountry = "";
+            activeCountryCode = "";
+            activeIp = "";
+            activePlace = "";
+            activeNetwork = "";
+            activeSinceMillis = 0;
+            downloadBytes = uploadBytes = downloadRate = uploadRate = 0;
+            previousDownloadBytes = previousUploadBytes = previousTrafficSampleAt = 0;
+            main.removeCallbacks(monitorEngine);
+            broadcast(null, error, null, null, null);
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            stopping = false;
+        });
+    }
+
+    private void broadcast(String country, String error, String ip, String place, String network) {
+        Intent state = new Intent(ACTION_STATE).setPackage(getPackageName());
+        state.putExtra("connected", country != null);
+        if (country != null) state.putExtra(EXTRA_COUNTRY, country);
+        if (country != null) state.putExtra(EXTRA_COUNTRY_CODE, activeCountryCode);
+        if (error != null) state.putExtra(EXTRA_ERROR, error);
+        if (ip != null) state.putExtra("ip", ip);
+        if (place != null) state.putExtra("place", place);
+        if (network != null) state.putExtra("network", network);
+        state.putExtra("download_bytes", downloadBytes);
+        state.putExtra("upload_bytes", uploadBytes);
+        state.putExtra("download_rate", downloadRate);
+        state.putExtra("upload_rate", uploadRate);
+        sendBroadcast(state);
+    }
+
+    private void sampleTraffic() {
+        try {
+            JSONObject sample = new JSONObject(NativeCore.traffic());
+            long downloaded = sample.optLong("received");
+            long uploaded = sample.optLong("sent");
+            long now = SystemClock.elapsedRealtime();
+            long elapsed = now - previousTrafficSampleAt;
+            if (elapsed > 0) {
+                downloadRate = Math.max(0, (downloaded - previousDownloadBytes) * 1000 / elapsed);
+                uploadRate = Math.max(0, (uploaded - previousUploadBytes) * 1000 / elapsed);
+            }
+            previousDownloadBytes = downloaded;
+            previousUploadBytes = uploaded;
+            previousTrafficSampleAt = now;
+            downloadBytes = downloaded;
+            uploadBytes = uploaded;
+            broadcast(activeCountry, null, activeIp, activePlace, activeNetwork);
+        } catch (Exception ignored) {}
+    }
+
+    @Override public void onRevoke() {
+        stopConnection("Android stopped the VPN connection.");
+        super.onRevoke();
+    }
+
+    @Override public void onDestroy() {
+        main.removeCallbacks(monitorEngine);
+        ParcelFileDescriptor active = tunnel;
+        tunnel = null;
+        if (active != null) try { active.close(); } catch (Exception ignored) {}
+        worker.shutdown();
+        super.onDestroy();
+    }
+
+    @Override public IBinder onBind(Intent intent) { return super.onBind(intent); }
+}

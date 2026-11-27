@@ -1,0 +1,12 @@
+/home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/deps/serde-63d74b55b827305a.d: /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/build/serde-2b6dc38641ca5f93/out/private.rs
+
+/home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/deps/libserde-63d74b55b827305a.rmeta: /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/build/serde-2b6dc38641ca5f93/out/private.rs
+
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs:
+/home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/build/serde-2b6dc38641ca5f93/out/private.rs:
+
+# env-dep:OUT_DIR=/home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/build/serde-2b6dc38641ca5f93/out

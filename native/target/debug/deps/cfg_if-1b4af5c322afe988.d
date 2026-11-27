@@ -1,0 +1,5 @@
+/home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/deps/cfg_if-1b4af5c322afe988.d: /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.5/src/lib.rs
+
+/home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/deps/libcfg_if-1b4af5c322afe988.rmeta: /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.5/src/lib.rs
+
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.5/src/lib.rs:

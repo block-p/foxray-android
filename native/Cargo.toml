@@ -1,0 +1,32 @@
+[package]
+name = "foxhole-android-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+cidr = "0.3"
+h2 = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1"
+jni = "0.22.4"
+log = "0.4"
+percent-encoding = "2"
+rand = "0.8"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = "0.7"
+tun2proxy = { version = "0.8.7", default-features = false }
+url = "2.5"
+webpki-roots = "1.0.12"
+zeroize = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-native-certs = "0.8"

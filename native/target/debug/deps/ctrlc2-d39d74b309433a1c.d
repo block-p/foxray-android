@@ -1,0 +1,11 @@
+/home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/deps/ctrlc2-d39d74b309433a1c.d: /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/lib.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/error.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/platform/mod.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/platform/unix/mod.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/signal.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/async.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/../README.md
+
+/home/blockp/Documents/Codex/2026-11-27/https-github-com-diercohen-foxhole-vpn/outputs/foxhole-android/native/target/debug/deps/libctrlc2-d39d74b309433a1c.rmeta: /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/lib.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/error.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/platform/mod.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/platform/unix/mod.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/signal.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/async.rs /home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/../README.md
+
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/lib.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/error.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/platform/mod.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/platform/unix/mod.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/signal.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/async.rs:
+/home/blockp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ctrlc2-4.0.2/src/../README.md:

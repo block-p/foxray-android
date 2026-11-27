@@ -1,0 +1,230 @@
+package org.foxholers.app;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.Settings;
+import androidx.core.content.FileProvider;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+final class AppUpdater {
+    private static final String RELEASES_URL = "https://github.com/block-p/foxhole-android/releases";
+    private static final Pattern TAG_VERSION = Pattern.compile("/releases/tag/v?(\\d+\\.\\d+\\.\\d+)");
+
+    static final class ReleaseInfo {
+        final String version;
+        final String apkUrl;
+
+        ReleaseInfo(String version, String apkUrl) {
+            this.version = version;
+            this.apkUrl = apkUrl;
+        }
+    }
+
+    interface ProgressListener {
+        void onProgress(int percent);
+    }
+
+    static String installedVersion(Context context) {
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return info.versionName != null ? info.versionName : "0.0.0";
+        } catch (Exception e) {
+            return "0.0.0";
+        }
+    }
+
+    static ReleaseInfo checkLatest(Context context) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(RELEASES_URL + "/latest");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setRequestProperty("User-Agent", "Foxhole-Android/" + installedVersion(context));
+            int code = conn.getResponseCode();
+            String location = conn.getHeaderField("Location");
+            String target = (code >= 300 && code < 400 && location != null)
+                ? location
+                : conn.getURL().toString();
+            Matcher m = TAG_VERSION.matcher(target);
+            if (!m.find()) return null;
+            String latest = m.group(1);
+            if (!isNewer(latest, installedVersion(context))) return null;
+            String apkUrl = RELEASES_URL + "/download/v" + latest
+                + "/phone-and-TV-android-foxhole-" + latest + ".apk";
+            return new ReleaseInfo(latest, apkUrl);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    static boolean isNewer(String candidate, String current) {
+        int[] a = parseSemver(candidate);
+        int[] b = parseSemver(current);
+        for (int i = 0; i < 3; i++) {
+            if (a[i] != b[i]) return a[i] > b[i];
+        }
+        return false;
+    }
+
+    private static int[] parseSemver(String raw) {
+        int[] out = new int[]{0, 0, 0};
+        if (raw == null) return out;
+        String clean = raw.trim();
+        if (clean.startsWith("v") || clean.startsWith("V")) clean = clean.substring(1);
+        int dash = clean.indexOf('-');
+        if (dash >= 0) clean = clean.substring(0, dash);
+        String[] parts = clean.split("\\.");
+        for (int i = 0; i < Math.min(3, parts.length); i++) {
+            try {
+                out[i] = Integer.parseInt(parts[i]);
+            } catch (NumberFormatException ignored) {
+                out[i] = 0;
+            }
+        }
+        return out;
+    }
+
+    static File downloadAndVerify(Context context, ReleaseInfo release, ProgressListener listener) throws Exception {
+        File dir = new File(context.getCacheDir(), "updates");
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new Exception("Could not create updates directory");
+        }
+        File[] old = dir.listFiles();
+        if (old != null) {
+            for (File f : old) {
+                if (f.isFile()) f.delete();
+            }
+        }
+        File part = new File(dir, "foxhole-" + release.version + ".apk.part");
+        File target = new File(dir, "foxhole-" + release.version + ".apk");
+
+        HttpURLConnection conn = openFollowingRedirects(release.apkUrl, context);
+        try {
+            long total = conn.getContentLengthLong();
+            long downloaded = 0;
+            int lastPercent = -1;
+            byte[] buf = new byte[16384];
+            try (InputStream in = conn.getInputStream();
+                 FileOutputStream out = new FileOutputStream(part)) {
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    downloaded += n;
+                    if (total > 0 && listener != null) {
+                        int pct = (int) Math.min(100, (downloaded * 100L) / total);
+                        if (pct != lastPercent) {
+                            lastPercent = pct;
+                            listener.onProgress(pct);
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect();
+        }
+
+        if (!part.renameTo(target)) {
+            throw new Exception("Could not finalize downloaded APK");
+        }
+
+        verifyApk(context, target);
+        return target;
+    }
+
+    private static HttpURLConnection openFollowingRedirects(String urlStr, Context context) throws Exception {
+        String current = urlStr;
+        for (int i = 0; i < 6; i++) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
+            conn.setRequestProperty("User-Agent", "Foxhole-Android/" + installedVersion(context));
+            int code = conn.getResponseCode();
+            if (code >= 300 && code < 400) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null) throw new Exception("Redirect without location");
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                throw new Exception("HTTP " + code);
+            }
+            return conn;
+        }
+        throw new Exception("Too many redirects");
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void verifyApk(Context context, File apkFile) throws Exception {
+        PackageManager pm = context.getPackageManager();
+        int flags = Build.VERSION.SDK_INT >= 28
+            ? PackageManager.GET_SIGNING_CERTIFICATES
+            : PackageManager.GET_SIGNATURES;
+        PackageInfo archive = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
+        if (archive == null || !context.getPackageName().equals(archive.packageName)) {
+            apkFile.delete();
+            throw new Exception("Downloaded APK is not Foxhole");
+        }
+        PackageInfo installed = pm.getPackageInfo(context.getPackageName(), flags);
+        byte[] expectedDigest = signingDigest(installed);
+        byte[] actualDigest = signingDigest(archive);
+        if (expectedDigest == null || actualDigest == null || !Arrays.equals(expectedDigest, actualDigest)) {
+            apkFile.delete();
+            throw new Exception("Update signing key does not match this build");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static byte[] signingDigest(PackageInfo info) {
+        try {
+            Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= 28 && info.signingInfo != null) {
+                sigs = info.signingInfo.hasMultipleSigners()
+                    ? info.signingInfo.getApkContentsSigners()
+                    : info.signingInfo.getSigningCertificateHistory();
+            } else {
+                sigs = info.signatures;
+            }
+            if (sigs == null || sigs.length == 0) return null;
+            return MessageDigest.getInstance("SHA-256").digest(sigs[0].toByteArray());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static boolean canInstallPackages(Context context) {
+        return Build.VERSION.SDK_INT < 26 || context.getPackageManager().canRequestPackageInstalls();
+    }
+
+    static Intent unknownSourcesIntent(Context context) {
+        return new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:" + context.getPackageName()));
+    }
+
+    static Intent installIntent(Context context, File apkFile) {
+        Uri uri = FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", apkFile);
+        return new Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
+}

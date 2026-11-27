@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application'
+}
+
+def releaseVersion = System.getenv('FOXHOLE_VERSION') ?: '0.1.0'
+def releaseCode = (System.getenv('FOXHOLE_VERSION_CODE') ?: '1').toInteger()
+def releaseKeystore = System.getenv('FOXHOLE_KEYSTORE')
+
+android {
+    namespace 'org.foxholers.app'
+    compileSdk 37
+    defaultConfig {
+        applicationId 'org.foxholers.app'
+        minSdk 26
+        targetSdk 35
+        versionCode releaseCode
+        versionName releaseVersion
+    }
+    signingConfigs {
+        if (releaseKeystore) {
+            release {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv('FOXHOLE_KEYSTORE_PASSWORD') ?: ''
+                keyAlias System.getenv('FOXHOLE_KEY_ALIAS') ?: ''
+                keyPassword System.getenv('FOXHOLE_KEY_PASSWORD') ?: (System.getenv('FOXHOLE_KEYSTORE_PASSWORD') ?: '')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (releaseKeystore) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.browser:browser:1.8.0'
+}
+
+tasks.register('buildRustAndroid', Exec) {
+    workingDir projectDir.parentFile
+    commandLine 'bash', 'build-rust.sh'
+}
+
+tasks.named('preBuild').configure {
+    dependsOn tasks.named('buildRustAndroid')
+}
