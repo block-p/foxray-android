@@ -203,6 +203,13 @@ public final class MainActivity extends Activity {
         header.addView(logo, size(38, 38));
         TextView brand = text("foxhole", 20);
         brand.setTypeface(null, Typeface.BOLD);
+        android.text.SpannableString brandLabel = new android.text.SpannableString(
+            "foxhole  v" + AppUpdater.installedVersion(this));
+        brandLabel.setSpan(new android.text.style.RelativeSizeSpan(0.55f), 9, brandLabel.length(), 0);
+        brandLabel.setSpan(new android.text.style.ForegroundColorSpan(0xff929b94), 9, brandLabel.length(), 0);
+        brand.setText(brandLabel);
+        brand.setSingleLine(true);
+        brand.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams brandParams = new LinearLayout.LayoutParams(0, dp(42), 1);
         brandParams.leftMargin = dp(12);
         brand.setGravity(Gravity.CENTER_VERTICAL);

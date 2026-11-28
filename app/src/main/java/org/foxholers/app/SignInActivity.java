@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
@@ -17,7 +18,9 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -45,13 +48,21 @@ public final class SignInActivity extends Activity {
         "else if(command==='fxaccounts:login'&&data&&data.sessionToken)post({t:'login',account:" +
         "{email:data.email,sessionToken:data.sessionToken,uid:data.uid,verified:!!data.verified}});" +
         "else if(command==='fxaccounts:oauth_login')post({t:'done'});" +
-        "});})();true;";
+        "});" +
+        "document.addEventListener('submit',e=>{" +
+        "if(e.isTrusted&&e.target instanceof HTMLFormElement&&" +
+        "e.target.querySelector('input[autocomplete=one-time-code],input[name=code][inputmode]'))" +
+        "post({t:'verifying'});},true);" +
+        "document.addEventListener('paste',e=>{" +
+        "if(e.isTrusted&&e.target instanceof HTMLInputElement&&e.target.autocomplete==='one-time-code')" +
+        "post({t:'verifying'});},true);})();true;";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final String bridgeNonce = newBridgeNonce();
     private TextView message;
     private WebView web;
+    private FrameLayout verificationOverlay;
     private String sessionToken;
     private String email;
     private String uid;
@@ -59,6 +70,12 @@ public final class SignInActivity extends Activity {
     private boolean checking;
     private boolean confirmed;
     private boolean finished;
+    private final Runnable checkSessionAgain = this::checkSession;
+    private final Runnable showVerificationPage = () -> {
+        if (finished || isFinishing()) return;
+        hideVerificationOverlay();
+        message.setText("Continue verification on the Mozilla page if prompted.");
+    };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -90,6 +107,7 @@ public final class SignInActivity extends Activity {
 
         message = text("Loading Mozilla sign-in…", 13);
         message.setTextColor(0xffaeb8b0);
+        message.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         LinearLayout.LayoutParams messageParams = size(-1, -2);
         messageParams.topMargin = dp(6);
         messageParams.bottomMargin = dp(10);
@@ -136,7 +154,16 @@ public final class SignInActivity extends Activity {
             }
         });
         LinearLayout.LayoutParams webParams = new LinearLayout.LayoutParams(-1, 0, 1);
-        root.addView(web, webParams);
+        FrameLayout browser = new FrameLayout(this);
+        browser.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        verificationOverlay = new FrameLayout(this);
+        verificationOverlay.setBackgroundColor(0xff101311);
+        verificationOverlay.setClickable(true);
+        verificationOverlay.addView(new ProgressBar(this),
+            new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        verificationOverlay.setVisibility(View.GONE);
+        browser.addView(verificationOverlay, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(browser, webParams);
         SafeContent.set(this, root);
 
         web.clearCache(true);
@@ -150,14 +177,22 @@ public final class SignInActivity extends Activity {
     }
 
     private void handleMessage(String raw) {
+        if (finished || isFinishing()) return;
         try {
             JSONObject event = new JSONObject(raw);
-            if ("done".equals(event.optString("t"))) {
+            String type = event.optString("t");
+            if ("verifying".equals(type)) {
+                showVerificationOverlay("Checking your verification code…");
+                checkSession();
+                return;
+            }
+            if ("done".equals(type)) {
                 confirmed = true;
+                showVerificationOverlay("Finishing Mozilla sign-in…");
                 if (sessionToken != null) saveAccount();
                 return;
             }
-            if (!"login".equals(event.optString("t"))) return;
+            if (!"login".equals(type)) return;
             JSONObject account = event.optJSONObject("account");
             if (account == null) return;
             String nextToken = account.optString("sessionToken", "");
@@ -172,13 +207,31 @@ public final class SignInActivity extends Activity {
             if (account.optBoolean("verified") || confirmed) {
                 saveAccount();
             } else {
-                message.setText("Confirm your Mozilla account. Foxhole is checking its status…");
+                if (verificationOverlay.getVisibility() != View.VISIBLE) {
+                    message.setText("Confirm your Mozilla account. Foxhole is checking its status…");
+                }
                 verifyUntil = System.currentTimeMillis() + 120_000;
                 checkSession();
             }
         } catch (Exception ignored) {
+            hideVerificationOverlay();
             message.setText("Mozilla sign-in returned an invalid response. Try again.");
         }
+    }
+
+    private void showVerificationOverlay(String status) {
+        if (finished || isFinishing()) return;
+        message.setText(status);
+        web.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        verificationOverlay.setVisibility(View.VISIBLE);
+        main.removeCallbacks(showVerificationPage);
+        main.postDelayed(showVerificationPage, 6_000);
+    }
+
+    private void hideVerificationOverlay() {
+        main.removeCallbacks(showVerificationPage);
+        verificationOverlay.setVisibility(View.GONE);
+        web.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
     }
 
     private final class MozillaBridge {
@@ -195,6 +248,7 @@ public final class SignInActivity extends Activity {
 
     private void checkSession() {
         if (checking || sessionToken == null || finished) return;
+        main.removeCallbacks(checkSessionAgain);
         checking = true;
         String token = sessionToken;
         worker.execute(() -> {
@@ -205,7 +259,8 @@ public final class SignInActivity extends Activity {
                 if ("VERIFIED".equals(result) || confirmed) {
                     saveAccount();
                 } else if (System.currentTimeMillis() < verifyUntil) {
-                    main.postDelayed(this::checkSession, 3_000);
+                    main.postDelayed(checkSessionAgain,
+                        verificationOverlay.getVisibility() == View.VISIBLE ? 1_000 : 3_000);
                 } else {
                     message.setText("Mozilla has not confirmed this sign-in yet. Finish verification, then try again.");
                 }
@@ -215,6 +270,7 @@ public final class SignInActivity extends Activity {
 
     private void saveAccount() {
         if (finished || sessionToken == null || email == null || uid == null) return;
+        showVerificationOverlay("Finishing Mozilla sign-in…");
         try {
             JSONObject account = new JSONObject();
             account.put("email", email);
@@ -227,6 +283,7 @@ public final class SignInActivity extends Activity {
             setResult(RESULT_OK);
             finish();
         } catch (Exception error) {
+            hideVerificationOverlay();
             message.setText("Foxhole could not securely save this account.");
         }
     }
@@ -276,8 +333,11 @@ public final class SignInActivity extends Activity {
     }
 
     private static String browserUserAgent() {
-        return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
-            + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+        long days = java.util.concurrent.TimeUnit.MILLISECONDS.toDays(
+            System.currentTimeMillis() - 1760400000000L);
+        long version = Math.max(144, 144 + days / 28);
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:" + version
+            + ".0) Gecko/20100101 Firefox/" + version + ".0";
     }
 
     private static boolean accountsOrigin(Uri uri) {
@@ -318,6 +378,10 @@ public final class SignInActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (verificationOverlay != null && verificationOverlay.getVisibility() == View.VISIBLE) {
+            hideVerificationOverlay();
+            return;
+        }
         if (web != null && web.canGoBack()) {
             web.goBack();
             return;
