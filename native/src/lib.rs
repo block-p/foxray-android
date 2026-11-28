@@ -256,7 +256,13 @@ fn connect_inner(token: String, country: String, routing_rules: String, tun_fd: 
     let (hostname, port, display_name, code) = candidates.swap_remove(best);
     let account = FirefoxAccount { auth_token: Zeroizing::new(token) };
     let server = serverlist::Server { hostname: hostname.clone(), port, quarantined: false };
-    let vpn_proxy = proxy::Proxy::start(account, server, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))), rules)?;
+    let vpn_proxy = proxy::Proxy::start(
+        account,
+        server,
+        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        rules,
+        false,
+    )?;
     let ip = vpn_proxy.initial_ip.as_ref().map(|info| info.address.to_string()).unwrap_or_default();
     let place = vpn_proxy.initial_ip.as_ref().map(|info| info.place.clone()).unwrap_or_default();
     let network = vpn_proxy.initial_ip.as_ref().map(|info| info.network.clone()).unwrap_or_default();
