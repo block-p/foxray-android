@@ -47,10 +47,12 @@ jobs:
           IFS='.' read -r major minor patch <<< "$v"
           export FOXHOLE_VERSION="$v"
           export FOXHOLE_VERSION_CODE=$((major * 10000 + minor * 100 + patch))
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            export FOXHOLE_KEYSTORE="$RUNNER_TEMP/release.jks"
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$FOXHOLE_KEYSTORE_PASSWORD" ] || [ -z "$FOXHOLE_KEY_ALIAS" ]; then
+            echo 'Release signing secrets are missing.' >&2
+            exit 1
           fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export FOXHOLE_KEYSTORE="$RUNNER_TEMP/release.jks"
           gradle assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk "phone-and-TV-android-foxhole-$v.apk"
 

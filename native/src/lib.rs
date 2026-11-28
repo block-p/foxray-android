@@ -1,21 +1,21 @@
 mod account;
-#[path = "../../../foxhole-rs/src/auth.rs"]
+#[path = "shared/auth.rs"]
 mod auth;
-#[path = "../../../foxhole-rs/src/guardian.rs"]
+#[path = "shared/guardian.rs"]
 mod guardian;
-#[path = "../../../foxhole-rs/src/http.rs"]
+#[path = "shared/http.rs"]
 mod http;
-#[path = "../../../foxhole-rs/src/network.rs"]
+#[path = "shared/network.rs"]
 mod network;
 #[allow(dead_code)]
-#[path = "../../../foxhole-rs/src/proxy.rs"]
+#[path = "shared/proxy.rs"]
 mod proxy;
 #[allow(dead_code)]
-#[path = "../../../foxhole-rs/src/routing.rs"]
+#[path = "shared/routing.rs"]
 mod routing;
-#[path = "../../../foxhole-rs/src/serverlist.rs"]
+#[path = "shared/serverlist.rs"]
 mod serverlist;
-#[path = "../../../foxhole-rs/src/udp.rs"]
+#[path = "shared/udp.rs"]
 mod udp;
 
 use account::FirefoxAccount;
