@@ -30,7 +30,7 @@ public final class SignInActivity extends Activity {
     private static final String CHANNEL_SCRIPT =
         "(function(){if(location.hostname!=='accounts.firefox.com'||window.foxholeChannel)return;" +
         "window.foxholeChannel=true;" +
-        "const post=m=>window.FoxholeBridge.postMessage(JSON.stringify(m));" +
+        "const post=m=>window.FoxholeBridge.postMessage(__FOXHOLE_BRIDGE_NONCE__,JSON.stringify(m));" +
         "const reply=(command,messageId,data)=>window.dispatchEvent(new CustomEvent('WebChannelMessageToContent'," +
         "{detail:{id:'account_updates',message:{command,messageId,data}}}));" +
         "window.addEventListener('WebChannelMessageToChrome',e=>{let d;" +
@@ -49,6 +49,7 @@ public final class SignInActivity extends Activity {
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final String bridgeNonce = newBridgeNonce();
     private TextView message;
     private WebView web;
     private String sessionToken;
@@ -98,26 +99,40 @@ public final class SignInActivity extends Activity {
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
-        settings.setSupportMultipleWindows(false);
+        settings.setSupportMultipleWindows(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setUserAgentString(firefoxUserAgent());
+        settings.setUserAgentString(browserUserAgent());
         web.addJavascriptInterface(new MozillaBridge(), "FoxholeBridge");
-        web.setWebChromeClient(new WebChromeClient());
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                WebView temp = new WebView(view.getContext());
+                temp.setWebViewClient(new WebViewClient() {
+                    @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        Uri u = req.getUrl();
+                        if ("https".equals(u.getScheme())) view.loadUrl(u.toString());
+                        return true;
+                    }
+                });
+                transport.setWebView(temp);
+                resultMsg.sendToTarget();
+                return true;
+            }
+        });
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                if (allowed(uri)) return false;
-                try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); }
-                catch (Exception ignored) { message.setText("This sign-in link could not be opened."); }
+                if ("https".equals(uri.getScheme()) && uri.getUserInfo() == null) return false;
                 return true;
             }
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                if (accountsOrigin(Uri.parse(url))) view.evaluateJavascript(CHANNEL_SCRIPT, null);
+                if (accountsOrigin(Uri.parse(url))) view.evaluateJavascript(channelScript(), null);
             }
             @Override public void onPageFinished(WebView view, String url) {
-                if (accountsOrigin(Uri.parse(url))) view.evaluateJavascript(CHANNEL_SCRIPT, null);
+                if (accountsOrigin(Uri.parse(url))) view.evaluateJavascript(channelScript(), null);
             }
         });
         LinearLayout.LayoutParams webParams = new LinearLayout.LayoutParams(-1, 0, 1);
@@ -167,7 +182,10 @@ public final class SignInActivity extends Activity {
     }
 
     private final class MozillaBridge {
-        @JavascriptInterface public void postMessage(String data) {
+        @JavascriptInterface public void postMessage(String nonce, String data) {
+            if (nonce == null || !MessageDigest.isEqual(
+                    nonce.getBytes(StandardCharsets.US_ASCII),
+                    bridgeNonce.getBytes(StandardCharsets.US_ASCII))) return;
             runOnUiThread(() -> {
                 Uri current = web == null ? null : Uri.parse(web.getUrl());
                 if (accountsOrigin(current)) handleMessage(data);
@@ -244,19 +262,22 @@ public final class SignInActivity extends Activity {
         }
     }
 
-    private static String firefoxUserAgent() {
-        long first = java.time.Instant.parse("2025-10-14T00:00:00Z").toEpochMilli();
-        int version = 144 + (int) Math.floor((System.currentTimeMillis() - first) / (28d * 86_400_000d));
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:" + version
-            + ".0) Gecko/20100101 Firefox/" + version + ".0";
+    private String channelScript() {
+        return CHANNEL_SCRIPT.replace("__FOXHOLE_BRIDGE_NONCE__", JSONObject.quote(bridgeNonce));
     }
 
-    private static boolean allowed(Uri uri) {
-        if (!"https".equals(uri.getScheme()) || uri.getUserInfo() != null) return false;
-        String host = uri.getHost();
-        return host != null && (under(host, "firefox.com") || under(host, "mozilla.org")
-            || under(host, "mozilla.com") || under(host, "google.com")
-            || under(host, "gstatic.com") || under(host, "apple.com"));
+    private static String newBridgeNonce() {
+        byte[] value = new byte[32];
+        new SecureRandom().nextBytes(value);
+        String nonce = android.util.Base64.encodeToString(value,
+            android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+        java.util.Arrays.fill(value, (byte) 0);
+        return nonce;
+    }
+
+    private static String browserUserAgent() {
+        return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+            + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
     }
 
     private static boolean accountsOrigin(Uri uri) {
@@ -297,6 +318,10 @@ public final class SignInActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (web != null && web.canGoBack()) {
+            web.goBack();
+            return;
+        }
         finish();
     }
 

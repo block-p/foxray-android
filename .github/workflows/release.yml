@@ -18,6 +18,12 @@ jobs:
           java-version: 21
           cache: gradle
 
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.6.0'
+          cache-provider: basic
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: armv7-linux-androideabi,aarch64-linux-android,x86_64-linux-android
@@ -29,12 +35,12 @@ jobs:
 
       - name: Build signed APK
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
           KEYSTORE_BASE64: ${{ secrets.FOXHOLE_KEYSTORE_BASE64 }}
           FOXHOLE_KEYSTORE_PASSWORD: ${{ secrets.FOXHOLE_KEYSTORE_PASSWORD }}
           FOXHOLE_KEY_ALIAS: ${{ secrets.FOXHOLE_KEY_ALIAS }}
           FOXHOLE_KEY_PASSWORD: ${{ secrets.FOXHOLE_KEY_PASSWORD }}
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           v="${GITHUB_REF_NAME#v}"
           IFS='.' read -r major minor patch <<< "$v"
           export FOXHOLE_VERSION="$v"
