@@ -20,7 +20,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class AppUpdater {
-    private static final String RELEASES_URL = "https://github.com/block-p/foxhole-android/releases";
+    private static final String RELEASES_URL = "https://github.com/block-p/foxhole-releases/releases";
     private static final Pattern TAG_VERSION = Pattern.compile("/releases/tag/v?(\\d+\\.\\d+\\.\\d+)");
 
     static final class ReleaseInfo {
