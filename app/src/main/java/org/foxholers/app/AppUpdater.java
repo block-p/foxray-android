@@ -102,74 +102,99 @@ final class AppUpdater {
         return out;
     }
 
-    static File downloadAndVerify(Context context, ReleaseInfo release, ProgressListener listener) throws Exception {
+    static final class DownloadCancellation {
+        private volatile boolean cancelled;
+        private volatile HttpURLConnection connection;
+
+        void cancel() {
+            cancelled = true;
+            HttpURLConnection active = connection;
+            if (active != null) java.util.concurrent.CompletableFuture.runAsync(active::disconnect);
+        }
+
+        private void check() throws java.io.InterruptedIOException {
+            if (cancelled) throw new java.io.InterruptedIOException("Download cancelled");
+        }
+    }
+
+    static File downloadAndVerify(Context context, ReleaseInfo release, DownloadCancellation cancellation,
+                                  ProgressListener listener) throws Exception {
+        cancellation.check();
         File dir = new File(context.getCacheDir(), "updates");
         if (!dir.exists() && !dir.mkdirs()) {
             throw new Exception("Could not create updates directory");
         }
-        File[] old = dir.listFiles();
-        if (old != null) {
-            for (File f : old) {
-                if (f.isFile()) f.delete();
-            }
-        }
-        File part = new File(dir, "foxhole-" + release.version + ".apk.part");
+        File part = new File(dir, "foxhole-" + release.version + ".part.apk");
         File target = new File(dir, "foxhole-" + release.version + ".apk");
 
-        HttpURLConnection conn = openFollowingRedirects(release.apkUrl, context);
         try {
-            long total = conn.getContentLengthLong();
-            long downloaded = 0;
-            int lastPercent = -1;
-            byte[] buf = new byte[16384];
-            try (InputStream in = conn.getInputStream();
-                 FileOutputStream out = new FileOutputStream(part)) {
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    out.write(buf, 0, n);
-                    downloaded += n;
-                    if (total > 0 && listener != null) {
-                        int pct = (int) Math.min(100, (downloaded * 100L) / total);
-                        if (pct != lastPercent) {
-                            lastPercent = pct;
-                            listener.onProgress(pct);
+            HttpURLConnection conn = openFollowingRedirects(release.apkUrl, context, cancellation);
+            try {
+                long total = conn.getContentLengthLong();
+                long downloaded = 0;
+                int lastPercent = -1;
+                byte[] buf = new byte[16384];
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(part)) {
+                    for (;;) {
+                        cancellation.check();
+                        int n = in.read(buf);
+                        if (n == -1) break;
+                        out.write(buf, 0, n);
+                        downloaded += n;
+                        if (total > 0 && listener != null) {
+                            int pct = (int) Math.min(100, (downloaded * 100L) / total);
+                            if (pct != lastPercent) {
+                                lastPercent = pct;
+                                listener.onProgress(pct);
+                            }
                         }
                     }
                 }
+            } finally {
+                cancellation.connection = null;
+                conn.disconnect();
             }
+            cancellation.check();
+            verifyApk(context, part);
+            cancellation.check();
+            if (!part.renameTo(target)) throw new Exception("Could not finalize downloaded APK");
+            return target;
         } finally {
-            conn.disconnect();
+            part.delete();
         }
-
-        if (!part.renameTo(target)) {
-            throw new Exception("Could not finalize downloaded APK");
-        }
-
-        verifyApk(context, target);
-        return target;
     }
 
-    private static HttpURLConnection openFollowingRedirects(String urlStr, Context context) throws Exception {
+    private static HttpURLConnection openFollowingRedirects(String urlStr, Context context,
+                                                            DownloadCancellation cancellation) throws Exception {
         String current = urlStr;
         for (int i = 0; i < 6; i++) {
+            cancellation.check();
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(30000);
-            conn.setRequestProperty("User-Agent", "Foxhole-Android/" + installedVersion(context));
-            int code = conn.getResponseCode();
-            if (code >= 300 && code < 400) {
-                String loc = conn.getHeaderField("Location");
-                conn.disconnect();
-                if (loc == null) throw new Exception("Redirect without location");
-                current = new URL(new URL(current), loc).toString();
-                continue;
+            cancellation.connection = conn;
+            boolean keep = false;
+            try {
+                cancellation.check();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setRequestProperty("User-Agent", "Foxhole-Android/" + installedVersion(context));
+                int code = conn.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null) throw new Exception("Redirect without location");
+                    current = new URL(new URL(current), loc).toString();
+                    continue;
+                }
+                if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+                keep = true;
+                return conn;
+            } finally {
+                if (!keep) {
+                    cancellation.connection = null;
+                    conn.disconnect();
+                }
             }
-            if (code < 200 || code >= 300) {
-                conn.disconnect();
-                throw new Exception("HTTP " + code);
-            }
-            return conn;
         }
         throw new Exception("Too many redirects");
     }

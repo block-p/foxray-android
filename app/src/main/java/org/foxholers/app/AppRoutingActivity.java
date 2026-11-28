@@ -45,6 +45,19 @@ public final class AppRoutingActivity extends Activity {
     private TextView modeNote;
     private LinearLayout appList;
     private LinearLayout ruleList;
+    private final java.util.concurrent.ExecutorService appLoader = java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    private static final class AppInfo {
+        final String packageName;
+        final String label;
+        final android.graphics.drawable.Drawable icon;
+
+        AppInfo(String packageName, String label, android.graphics.drawable.Drawable icon) {
+            this.packageName = packageName;
+            this.label = label;
+            this.icon = icon;
+        }
+    }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -103,7 +116,7 @@ public final class AppRoutingActivity extends Activity {
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(-1, 0, 1);
         scrollParams.topMargin = dp(12);
         root.addView(scroll, scrollParams);
-        loadApps();
+        buildSettingsSections();
 
         TextView note = text("Changes apply the next time you connect.", 12);
         note.setTextColor(0xff929b94);
@@ -130,14 +143,37 @@ public final class AppRoutingActivity extends Activity {
             FrameLayout host = new FrameLayout(this);
             host.setBackgroundColor(0xff101311);
             host.addView(root, new FrameLayout.LayoutParams(dp(760), -1, Gravity.CENTER));
-            setContentView(host);
+            SafeContent.set(this, host);
         } else {
-            setContentView(root);
+            SafeContent.set(this, root);
         }
         splitSwitch.requestFocus();
+        loadApps();
     }
 
-    private void loadApps() {
+    @Override protected void onDestroy() {
+        appLoader.shutdownNow();
+        super.onDestroy();
+    }
+
+    private void buildSettingsSections() {
+        appList.addView(sectionHeader("Kill Switch"));
+        TextView killSwitchNote = text("In Android VPN settings, open Foxhole and enable Always-on VPN and Block connections without VPN. This also blocks apps excluded by split tunneling.", 12);
+        killSwitchNote.setTextColor(0xff929b94);
+        appList.addView(killSwitchNote, size(-1, -2));
+        Button vpnSettings = actionButton("Android VPN settings", false);
+        vpnSettings.setOnClickListener(v -> {
+            try {
+                startActivity(new android.content.Intent(android.provider.Settings.ACTION_VPN_SETTINGS));
+            } catch (android.content.ActivityNotFoundException ignored) {
+                android.widget.Toast.makeText(this, "VPN settings are not available on this device.", android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams vpnSettingsParams = size(-1, 40);
+        vpnSettingsParams.topMargin = dp(8);
+        vpnSettingsParams.bottomMargin = dp(12);
+        appList.addView(vpnSettings, vpnSettingsParams);
+
         appList.addView(sectionHeader("Shield"));
         addShieldToggle("Block ads and trackers", "shield list ads");
         addShieldToggle("Block malicious domains", "shield list malware");
@@ -155,7 +191,7 @@ public final class AppRoutingActivity extends Activity {
         rulesHeading.addView(rulesHint, new LinearLayout.LayoutParams(0, dp(42), 1));
         Button addRule = actionButton("Add rule", false);
         rulesHeading.addView(addRule, size(100, 38));
-        addRule.setOnClickListener(v -> showRuleDialog());
+        addRule.setOnClickListener(v -> showRuleDialog(-1));
         appList.addView(rulesHeading, size(-1, 44));
         ruleList = new LinearLayout(this);
         ruleList.setOrientation(LinearLayout.VERTICAL);
@@ -163,26 +199,45 @@ public final class AppRoutingActivity extends Activity {
         renderRules();
         appList.addView(sectionHeader("Apps"));
 
-        LinkedHashMap<String, LauncherActivityInfo> unique = new LinkedHashMap<>();
-        try {
-            LauncherApps launcher = (LauncherApps) getSystemService(Context.LAUNCHER_APPS_SERVICE);
-            UserHandle user = Process.myUserHandle();
-            for (LauncherActivityInfo activity : launcher.getActivityList(null, user)) {
-                String packageName = activity.getApplicationInfo().packageName;
-                if (!packageName.equals(getPackageName())) unique.putIfAbsent(packageName, activity);
-            }
-        } catch (RuntimeException ignored) {}
+    }
 
-        List<LauncherActivityInfo> apps = new ArrayList<>(unique.values());
-        Collections.sort(apps, (a, b) -> a.getLabel().toString().compareToIgnoreCase(b.getLabel().toString()));
-        if (apps.isEmpty()) {
-            TextView empty = text("No launchable apps were found.", 14);
-            empty.setTextColor(0xff929b94);
-            empty.setPadding(dp(16), dp(18), dp(16), dp(18));
-            appList.addView(empty);
-            return;
-        }
-        for (LauncherActivityInfo app : apps) addAppRow(app);
+    private void loadApps() {
+        TextView status = text("Loading installed apps…", 14);
+        status.setTextColor(0xff929b94);
+        status.setPadding(dp(16), dp(18), dp(16), dp(18));
+        appList.addView(status, size(-1, -2));
+        appLoader.execute(() -> {
+            LinkedHashMap<String, AppInfo> unique = new LinkedHashMap<>();
+            try {
+                LauncherApps launcher = (LauncherApps) getSystemService(Context.LAUNCHER_APPS_SERVICE);
+                UserHandle user = Process.myUserHandle();
+                for (LauncherActivityInfo activity : launcher.getActivityList(null, user)) {
+                    if (Thread.currentThread().isInterrupted()) return;
+                    String packageName = activity.getApplicationInfo().packageName;
+                    if (packageName.equals(getPackageName()) || unique.containsKey(packageName)) continue;
+                    android.graphics.drawable.Drawable icon = null;
+                    try { icon = activity.getIcon(0); } catch (RuntimeException ignored) {}
+                    unique.put(packageName, new AppInfo(packageName, activity.getLabel().toString(), icon));
+                }
+            } catch (RuntimeException ignored) {}
+            List<AppInfo> apps = new ArrayList<>(unique.values());
+            apps.sort((a, b) -> a.label.compareToIgnoreCase(b.label));
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (apps.isEmpty()) status.setText("No launchable apps were found.");
+                else {
+                    appList.removeView(status);
+                    appendAppRows(apps, 0);
+                }
+            });
+        });
+    }
+
+    private void appendAppRows(List<AppInfo> apps, int offset) {
+        if (isFinishing() || isDestroyed()) return;
+        int end = Math.min(offset + 8, apps.size());
+        for (int i = offset; i < end; i++) addAppRow(apps.get(i));
+        if (end < apps.size()) appList.postOnAnimation(() -> appendAppRows(apps, end));
     }
 
     private void addShieldToggle(String label, String directive) {
@@ -216,7 +271,7 @@ public final class AppRoutingActivity extends Activity {
         return header;
     }
 
-    private void showRuleDialog() {
+    private void showRuleDialog(int index) {
         LinearLayout fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
         fields.setPadding(dp(20), dp(8), dp(20), 0);
@@ -235,35 +290,60 @@ public final class AppRoutingActivity extends Activity {
         path.setAdapter(adapter);
         fields.addView(path, size(-1, 48));
 
-        new AlertDialog.Builder(this)
-            .setTitle("Routing rule")
+        if (index >= 0) {
+            String[] existing = domainRules.get(index).split("\\s+", 3);
+            if (existing.length == 3) {
+                domain.setText(existing[2]);
+                for (int i = 0; i < rules.length; i++) {
+                    if (rules[i].equals(existing[0] + " " + existing[1])) path.setSelection(i);
+                }
+            }
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(index < 0 ? "Add routing rule" : "Edit routing rule")
             .setView(fields)
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Add", (dialog, which) -> {
-                String value = domain.getText().toString().trim();
-                List<String> candidate = new ArrayList<>(domainRules);
-                candidate.add(rules[path.getSelectedItemPosition()] + " " + value);
-                String validation;
-                try { validation = NativeCore.validateRoutingRules(rulesText(candidate)); }
-                catch (Throwable error) { validation = "ERR:Routing rules are unavailable."; }
-                if (!"OK".equals(validation)) {
-                    String message = validation != null && validation.startsWith("ERR:")
-                        ? validation.substring(4) : "Could not validate the routing rule.";
-                    android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show();
-                    return;
-                }
-                domainRules.add(candidate.get(candidate.size() - 1));
-                renderRules();
-            })
-            .show();
+            .setPositiveButton("Save", null)
+            .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = domain.getText().toString().trim();
+            int selected = path.getSelectedItemPosition();
+            if (value.isEmpty() || value.matches(".*[\\s#].*")) {
+                domain.setError("Enter a domain or an IP network.");
+                return;
+            }
+            if (selected == 3 && android.os.Build.VERSION.SDK_INT < 33) {
+                domain.setError("IP bypass requires Android 13 or later.");
+                return;
+            }
+            String rule = rules[selected] + " " + value;
+            List<String> candidate = new ArrayList<>(domainRules);
+            if (index < 0) candidate.add(rule);
+            else candidate.set(index, rule);
+            String validation = NativeCore.validateRoutingRules(rulesText(candidate));
+            if (!"OK".equals(validation)) {
+                domain.setError(validation != null && validation.startsWith("ERR:")
+                    ? validation.substring(4) : "Could not validate the routing rule.");
+                return;
+            }
+            domainRules.clear();
+            domainRules.addAll(candidate);
+            renderRules();
+            dialog.dismiss();
+        }));
+        dialog.show();
     }
 
     private void renderRules() {
         if (ruleList == null) return;
         ruleList.removeAllViews();
-        for (String rule : domainRules) {
+        for (int i = 0; i < domainRules.size(); i++) {
+            int index = i;
+            String rule = domainRules.get(i);
             String[] fields = rule.split("\\s+");
-            if (fields.length != 3 || ("shield".equals(fields[0]) && "list".equals(fields[1]))) continue;
+            if (fields.length != 3 || ("shield".equals(fields[0]) && "list".equals(fields[1]))
+                || ("tun".equals(fields[0]) && "kill-switch".equals(fields[1]))) continue;
             String action = fields[1];
             boolean shieldRule = "shield".equals(fields[0]);
             String label = shieldRule
@@ -282,7 +362,9 @@ public final class AppRoutingActivity extends Activity {
             TextView kind = text(label, 10);
             kind.setTextColor(("BLOCK".equals(label) || "SHIELD".equals(label)) ? 0xffff927e : 0xffa8ed68);
             row.addView(kind, size(-2, 36));
-            int index = domainRules.indexOf(rule);
+            row.setFocusable(true);
+            row.setContentDescription("Edit " + fields[2] + " routing rule");
+            row.setOnClickListener(v -> showRuleDialog(index));
             TextView remove = text("×", 22);
             remove.setTextColor(0xff929b94);
             remove.setGravity(Gravity.CENTER);
@@ -311,8 +393,8 @@ public final class AppRoutingActivity extends Activity {
         return text.toString();
     }
 
-    private void addAppRow(LauncherActivityInfo app) {
-        String packageName = app.getApplicationInfo().packageName;
+    private void addAppRow(AppInfo app) {
+        String packageName = app.packageName;
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(14), dp(6), dp(12), dp(6));
@@ -320,11 +402,11 @@ public final class AppRoutingActivity extends Activity {
         row.setBackground(focusBackground(0xff191d1a, 0xff191d1a, 0xff29352d, 0xffa8ed68));
 
         ImageView icon = new ImageView(this);
-        try { icon.setImageDrawable(app.getIcon(0)); }
-        catch (RuntimeException ignored) { icon.setImageResource(android.R.drawable.sym_def_app_icon); }
+        if (app.icon != null) icon.setImageDrawable(app.icon);
+        else icon.setImageResource(android.R.drawable.sym_def_app_icon);
         row.addView(icon, size(36, 36));
 
-        TextView label = text(app.getLabel().toString(), 14);
+        TextView label = text(app.label, 14);
         label.setSingleLine(true);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         label.setGravity(Gravity.CENTER_VERTICAL);
@@ -338,13 +420,13 @@ public final class AppRoutingActivity extends Activity {
             new int[] { 0xffa8ed68, 0xff929b94 }
         ));
         check.setChecked(selectedPackages.contains(packageName));
-        check.setContentDescription("Use " + app.getLabel() + " with Foxhole VPN");
+        check.setContentDescription("Use " + app.label + " with Foxhole VPN");
         check.setOnCheckedChangeListener((button, checked) -> {
             if (checked) selectedPackages.add(packageName);
             else selectedPackages.remove(packageName);
         });
         row.addView(check, size(48, 46));
-        row.setContentDescription(app.getLabel().toString());
+        row.setContentDescription(app.label);
         row.setOnClickListener(v -> check.setChecked(!check.isChecked()));
         appList.addView(row, size(-1, 58));
         View divider = new View(this);

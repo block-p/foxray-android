@@ -76,7 +76,7 @@ public final class MainActivity extends Activity {
     private Button updateAction;
     private AppUpdater.ReleaseInfo availableUpdate;
     private java.io.File pendingInstallApk;
-    private boolean updateDownloading;
+    private AppUpdater.DownloadCancellation activeDownload;
     private ImageView accountButton, currentFlag, appUsageChevron, appUsageRefreshIcon, locationsRefreshIcon, ipRefreshIcon;
     private FrameLayout appUsageRefreshButton, locationsRefreshButton, ipRefreshButton;
     private ValueAnimator connectPulse;
@@ -98,38 +98,37 @@ public final class MainActivity extends Activity {
     private static final int NOTIFICATION_REQUEST = 73;
     private static final String STATE_PENDING_CONNECT = "pending_connect_after_login";
 
+    private static final java.util.concurrent.atomic.AtomicLong NEXT_REGION_REFRESH = new java.util.concurrent.atomic.AtomicLong();
+    private long regionRefreshId;
+
     private final BroadcastReceiver vpnReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
+            syncVpnState();
             String error = intent.getStringExtra(FoxholeVpnService.EXTRA_ERROR);
-            if (error != null) {
-                setConnectionHeader("Disconnected", null, false);
-                syncLocationSelection();
-                Toast.makeText(MainActivity.this, error, Toast.LENGTH_LONG).show();
-                ipValue.setText("—");
-                networkValue.setText("—");
-                updateTraffic(0, 0, 0, 0);
-                return;
-            }
-            if (!intent.getBooleanExtra("connected", false)) {
-                setConnectionHeader("Disconnected", null, false);
-                syncLocationSelection();
-                ipValue.setText("—");
-                networkValue.setText("—");
-                updateTraffic(0, 0, 0, 0);
-                return;
-            }
-            String country = intent.getStringExtra(FoxholeVpnService.EXTRA_COUNTRY);
-            if (country == null) return;
-            setConnectionHeader(country, intent.getStringExtra(FoxholeVpnService.EXTRA_COUNTRY_CODE), true);
-            syncLocationSelection();
-            String ip = intent.getStringExtra("ip");
-            String place = intent.getStringExtra("place");
-            String network = intent.getStringExtra("network");
-            updateIp(ip, place, network);
-            updateTraffic(intent.getLongExtra("download_bytes", 0), intent.getLongExtra("upload_bytes", 0),
-                intent.getLongExtra("download_rate", 0), intent.getLongExtra("upload_rate", 0));
+            if (error != null) Toast.makeText(MainActivity.this, error, Toast.LENGTH_LONG).show();
         }
     };
+
+    private void syncVpnState() {
+        boolean wasConnected = "Connected".equals(connectionState);
+        if (FoxholeVpnService.connected) {
+            if (!wasConnected || !FoxholeVpnService.activeCountry.equals(current.getText().toString())) {
+                setConnectionHeader(FoxholeVpnService.activeCountry, FoxholeVpnService.activeCountryCode, true);
+            }
+            updateIp(FoxholeVpnService.activeIp, FoxholeVpnService.activePlace, FoxholeVpnService.activeNetwork);
+            updateTraffic(FoxholeVpnService.downloadBytes, FoxholeVpnService.uploadBytes,
+                FoxholeVpnService.downloadRate, FoxholeVpnService.uploadRate);
+            if (!wasConnected) {
+                if (busy) cancelRegionRefresh();
+                load(false);
+            }
+        } else {
+            setConnectionHeader(FoxholeVpnService.disconnecting ? "Disconnecting"
+                : FoxholeVpnService.starting ? "Connecting" : "Disconnected", null, false);
+            updateTraffic(0, 0, 0, 0);
+        }
+        syncLocationSelection();
+    }
 
     private static final class Region {
         final String code, name;
@@ -183,6 +182,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        NativeCore.configureRegionCache(this);
         pendingConnect = state != null && state.getBoolean(STATE_PENDING_CONNECT, false);
         getWindow().setStatusBarColor(0xff101311);
         getWindow().setNavigationBarColor(0xff101311);
@@ -335,7 +335,10 @@ public final class MainActivity extends Activity {
         locationsRefreshButton.setContentDescription("Refresh locations");
         locationsRefreshButton.setFocusable(true);
         locationsRefreshButton.setBackground(focusBackground(0xff202722, 0xff2a332d, 0xff29352d, 0xffa8ed68, 10));
-        locationsRefreshButton.setOnClickListener(v -> load());
+        locationsRefreshButton.setOnClickListener(v -> {
+            if (busy) cancelRegionRefresh();
+            else load(true);
+        });
         locationsRefreshIcon = new ImageView(this);
         locationsRefreshIcon.setImageResource(R.drawable.ic_refresh);
         locationsRefreshIcon.setColorFilter(0xffa8ed68);
@@ -358,26 +361,27 @@ public final class MainActivity extends Activity {
             FrameLayout host = new FrameLayout(this);
             host.setBackgroundColor(0xff101311);
             host.addView(root, new FrameLayout.LayoutParams(dp(760), -1, Gravity.CENTER));
-            setContentView(host);
+            SafeContent.set(this, host);
         } else {
-            setContentView(root);
+            SafeContent.set(this, root);
         }
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
             connect.requestFocus();
         }
         updateAccount();
-        if (FoxholeVpnService.connected && FoxholeVpnService.activeCountry != null) {
-            setConnectionHeader(FoxholeVpnService.activeCountry, FoxholeVpnService.activeCountryCode, true);
-            updateIp(FoxholeVpnService.activeIp, FoxholeVpnService.activePlace, FoxholeVpnService.activeNetwork);
-            updateTraffic(FoxholeVpnService.downloadBytes, FoxholeVpnService.uploadBytes,
-                FoxholeVpnService.downloadRate, FoxholeVpnService.uploadRate);
-        } else if (FoxholeVpnService.starting) {
-            setConnectionHeader("Connecting", null, false);
-        } else {
-            setConnectionHeader("Disconnected", null, false);
-            setIpRefreshEnabled(false);
-        }
-        load();
+        render();
+        worker.execute(() -> {
+            List<Region> cached = decodeRegions(NativeCore.regions(0));
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (!cached.isEmpty() && regions.isEmpty()) {
+                    regions.addAll(cached);
+                    render();
+                }
+                syncVpnState();
+                if (!busy) load(false);
+            });
+        });
         checkForUpdate();
     }
 
@@ -424,30 +428,37 @@ public final class MainActivity extends Activity {
     }
 
     private void startUpdate() {
-        if (availableUpdate == null || updateDownloading) return;
-        updateDownloading = true;
-        updateAction.setEnabled(false);
-        updateAction.setText("0%");
+        if (activeDownload != null) {
+            activeDownload.cancel();
+            activeDownload = null;
+            updateAction.setText("Update");
+            updateSubtitle.setText("Download cancelled");
+            return;
+        }
+        if (availableUpdate == null) return;
+        AppUpdater.DownloadCancellation download = new AppUpdater.DownloadCancellation();
+        activeDownload = download;
+        updateAction.setText("Cancel");
         updateSubtitle.setText("Downloading v" + availableUpdate.version + "…");
         AppUpdater.ReleaseInfo release = availableUpdate;
         updateWorker.execute(() -> {
             try {
-                java.io.File apk = AppUpdater.downloadAndVerify(this, release, pct -> runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed() && updateDownloading) {
-                        updateAction.setText(pct + "%");
+                java.io.File apk = AppUpdater.downloadAndVerify(this, release, download, pct -> runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && activeDownload == download) {
+                        updateSubtitle.setText("Downloading v" + release.version + " · " + pct + "%");
                     }
                 }));
                 runOnUiThread(() -> {
-                    updateDownloading = false;
-                    updateAction.setEnabled(true);
-                    updateAction.setText("Install");
+                    if (isFinishing() || isDestroyed() || activeDownload != download) return;
+                    activeDownload = null;
+                    updateAction.setText("Update");
                     updateSubtitle.setText("Ready to install v" + release.version);
-                    if (!isFinishing() && !isDestroyed()) launchInstaller(apk);
+                    launchInstaller(apk);
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
-                    updateDownloading = false;
-                    updateAction.setEnabled(true);
+                    if (isFinishing() || isDestroyed() || activeDownload != download) return;
+                    activeDownload = null;
                     updateAction.setText("Retry");
                     String msg = error.getMessage() != null ? error.getMessage() : "Download failed";
                     updateSubtitle.setText(msg);
@@ -610,7 +621,8 @@ public final class MainActivity extends Activity {
             }
             appUsageCard.setVisibility(View.VISIBLE);
         } else {
-            current.setText("Connecting".equals(label) ? "Connecting…" : "Not connected");
+            current.setText("Connecting".equals(label) ? "Connecting…"
+                : "Disconnecting".equals(label) ? "Disconnecting…" : "Not connected");
             currentFlag.setVisibility(View.GONE);
             currentFlagCode = "";
             LinearLayout.LayoutParams titleParams = (LinearLayout.LayoutParams) current.getLayoutParams();
@@ -658,13 +670,16 @@ public final class MainActivity extends Activity {
         if (connect == null) return;
         boolean connecting = "Connecting".equals(connectionState) || FoxholeVpnService.starting;
         boolean connected = "Connected".equals(connectionState);
+        boolean disconnecting = FoxholeVpnService.disconnecting || "Disconnecting".equals(connectionState);
+        connect.setEnabled(!disconnecting);
         boolean emphasized = connected || connecting;
         int background = emphasized ? 0xffa8ed68 : 0xff202722;
         int foreground = emphasized ? 0xff101311 : 0xffa8ed68;
         connectIcon.setColorFilter(foreground);
         connect.setBackground(focusBackground(background, emphasized ? 0xffa8ed68 : 0xff3b5a3a,
             emphasized ? 0xffbdff89 : 0xff29352d, emphasized ? Color.WHITE : 0xffa8ed68, 40));
-        connect.setContentDescription(connecting ? "Cancel VPN connection"
+        connect.setContentDescription(disconnecting ? "Disconnecting VPN"
+            : connecting ? "Cancel VPN connection"
             : connected ? "Disconnect VPN" : "Connect to VPN");
         if (connecting) {
             if (connectPulse == null) {
@@ -705,6 +720,7 @@ public final class MainActivity extends Activity {
     }
 
     private void setLocationsLoading(boolean loading) {
+        locationsRefreshButton.setContentDescription(loading ? "Cancel region refresh" : "Refresh locations");
         locationsRefreshAnimation = refreshRotation(locationsRefreshIcon, locationsRefreshAnimation, loading);
     }
 
@@ -991,7 +1007,7 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("Sign out", (dialog, which) -> {
                     AccountVault.clear(this);
                     updateAccount();
-                    if (FoxholeVpnService.connected) {
+                    if (FoxholeVpnService.connected || FoxholeVpnService.starting) {
                         startService(new Intent(this, FoxholeVpnService.class).setAction(FoxholeVpnService.ACTION_DISCONNECT));
                     }
                 })
@@ -1000,8 +1016,11 @@ public final class MainActivity extends Activity {
     }
 
     private void onConnect() {
+        if (FoxholeVpnService.disconnecting || "Disconnecting".equals(connectionState)) return;
         if (FoxholeVpnService.connected || FoxholeVpnService.starting || "Connecting".equals(connectionState)) {
             startService(new Intent(this, FoxholeVpnService.class).setAction(FoxholeVpnService.ACTION_DISCONNECT));
+            setConnectionHeader("Disconnecting", null, false);
+            syncLocationSelection();
             return;
         }
         if (AccountVault.load(this) == null) {
@@ -1036,6 +1055,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        syncVpnState();
         updateAccount();
         if (pendingInstallApk != null && pendingInstallApk.exists() && AppUpdater.canInstallPackages(this)) {
             java.io.File apk = pendingInstallApk;
@@ -1053,8 +1073,8 @@ public final class MainActivity extends Activity {
         super.onStart();
         if (!receiverRegistered) {
             IntentFilter filter = new IntentFilter(FoxholeVpnService.ACTION_STATE);
-            if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(vpnReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            else registerReceiver(vpnReceiver, filter);
+            androidx.core.content.ContextCompat.registerReceiver(this, vpnReceiver, filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
             receiverRegistered = true;
         }
     }
@@ -1103,7 +1123,7 @@ public final class MainActivity extends Activity {
 
     private boolean canSelectLocation() {
         return !FoxholeVpnService.connected && !FoxholeVpnService.starting
-            && !"Connecting".equals(connectionState);
+            && !"Connecting".equals(connectionState) && !"Disconnecting".equals(connectionState);
     }
 
     private void syncLocationSelection() {
@@ -1176,45 +1196,57 @@ public final class MainActivity extends Activity {
         View line = new View(this); line.setBackgroundColor(0xff2a332d); list.addView(line, size(-1, 1));
     }
 
-    private void load() {
+    private static List<Region> decodeRegions(String response) {
+        List<Region> found = new ArrayList<>();
+        if (response == null || response.startsWith("ERR:")) return found;
+        try {
+            JSONArray records = new JSONArray(response);
+            HashSet<String> seen = new HashSet<>();
+            for (int i = 0; i < records.length(); i++) {
+                JSONObject item = records.optJSONObject(i);
+                if (item == null) continue;
+                String code = item.optString("code");
+                if (code.matches("[A-Za-z]{2}") && seen.add(code)) {
+                    found.add(new Region(code, item.optString("name", code), item.optBoolean("locked")));
+                }
+            }
+        } catch (org.json.JSONException ignored) {}
+        Collections.sort(found, (a, b) -> a.name.compareToIgnoreCase(b.name));
+        return found;
+    }
+
+    private void cancelRegionRefresh() {
+        NativeCore.cancelRegionRefresh(regionRefreshId);
+        regionRefreshId = 0;
+        busy = false;
+        setLocationsLoading(false);
+    }
+
+    private void load(boolean manual) {
         if (busy) return;
+        long request = NEXT_REGION_REFRESH.incrementAndGet();
+        regionRefreshId = request;
+        NativeCore.beginRegionRefresh(request);
         busy = true;
         setLocationsLoading(true);
         worker.execute(() -> {
-            try {
-                String response = NativeCore.regions();
-                if (response == null || response.startsWith("ERR:")) {
-                    throw new Exception("Could not load Mozilla VPN locations");
-                }
-                JSONArray records = new JSONArray(response);
-                List<Region> found = new ArrayList<>();
-                HashSet<String> seen = new HashSet<>();
-                for (int i = 0; i < records.length(); i++) {
-                    JSONObject item = records.getJSONObject(i);
-                    String code = item.optString("code");
-                    String name = item.optString("name", code);
-                    if (!code.matches("[A-Za-z]{2}") || name.equals("CatchAll Anycast") || !seen.add(code)) continue;
-                    found.add(new Region(code, name, item.optBoolean("locked")));
-                }
-                Collections.sort(found, (a, b) -> a.name.compareToIgnoreCase(b.name));
-                if (found.isEmpty()) throw new Exception("No locations returned");
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
+            List<Region> found = decodeRegions(NativeCore.regions(request));
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || request != regionRefreshId) return;
+                NativeCore.cancelRegionRefresh(request);
+                regionRefreshId = 0;
+                busy = false;
+                setLocationsLoading(false);
+                if (!found.isEmpty()) {
                     regions.clear();
                     regions.addAll(found);
                     render();
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed())
-                        Toast.makeText(MainActivity.this, "Could not load VPN locations", Toast.LENGTH_SHORT).show();
-                });
-            } finally {
-                runOnUiThread(() -> {
-                    busy = false;
-                    if (!isFinishing() && !isDestroyed()) setLocationsLoading(false);
-                });
-            }
+                } else if (manual || regions.isEmpty()) {
+                    String message = regions.isEmpty() ? "Could not load VPN locations"
+                        : "Refresh failed. Using saved VPN locations.";
+                    Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+                }
+            });
         });
     }
 
@@ -1259,6 +1291,10 @@ public final class MainActivity extends Activity {
         if (connectPulse != null) connectPulse.cancel();
         if (locationsRefreshAnimation != null) locationsRefreshAnimation.cancel();
         if (ipRefreshAnimation != null) ipRefreshAnimation.cancel();
+        if (activeDownload != null) activeDownload.cancel();
+        NativeCore.cancelRegionRefresh(regionRefreshId);
+        activeDownload = null;
+        updateWorker.shutdownNow();
         worker.shutdownNow();
         usageWorker.shutdownNow();
         super.onDestroy();

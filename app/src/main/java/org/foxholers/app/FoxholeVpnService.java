@@ -37,6 +37,7 @@ public final class FoxholeVpnService extends VpnService {
     private volatile boolean stopping;
     static volatile boolean connected;
     static volatile boolean starting;
+    static volatile boolean disconnecting;
     static volatile String activeCountry = "";
     static volatile String activeCountryCode = "";
     static volatile String activeIp = "";
@@ -67,6 +68,7 @@ public final class FoxholeVpnService extends VpnService {
 
     @Override public void onCreate() {
         super.onCreate();
+        NativeCore.configureRegionCache(this);
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "VPN connection", NotificationManager.IMPORTANCE_LOW));
     }
@@ -77,14 +79,22 @@ public final class FoxholeVpnService extends VpnService {
             stopConnection(null);
             return START_NOT_STICKY;
         }
-        if (!ACTION_CONNECT.equals(action)) {
+        boolean systemStart = SERVICE_INTERFACE.equals(action)
+            || (action == null && Build.VERSION.SDK_INT >= 29 && isAlwaysOn());
+        if (!ACTION_CONNECT.equals(action) && !systemStart) {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
+        if (starting || connected || stopping) return START_NOT_STICKY;
+        SharedPreferences preferences = getSharedPreferences("vpn_connection", MODE_PRIVATE);
+        String requestedCountry = systemStart ? preferences.getString("country", "fastest")
+            : intent.getStringExtra(EXTRA_COUNTRY);
+        String country = requestedCountry == null ? "fastest" : requestedCountry;
+        if (!systemStart) preferences.edit().putString("country", country).apply();
         startAsForeground("Connecting to Firefox VPN…");
+        NativeCore.setStartCancelled(false);
         starting = true;
-        String country = intent.getStringExtra(EXTRA_COUNTRY);
-        worker.execute(() -> connect(country == null ? "fastest" : country));
+        worker.execute(() -> connect(country));
         return START_NOT_STICKY;
     }
 
@@ -112,9 +122,14 @@ public final class FoxholeVpnService extends VpnService {
                 .addDnsServer("198.18.0.2")
                 .addAddress("fdfe:dcba:9876::1", 128)
                 .addRoute("::", 0);
+            boolean lockdown = Build.VERSION.SDK_INT >= 29 && isLockdownEnabled();
             for (String line : routingRules.split("\\R")) {
                 String directive = line.split("#", 2)[0].trim();
                 String[] fields = directive.isEmpty() ? new String[0] : directive.split("\\s+");
+                if (lockdown && fields.length == 3 && "direct".equals(fields[1])) {
+                    stopConnection("Remove Direct and IP bypass rules before using Android's Kill Switch.");
+                    return;
+                }
                 if (fields.length >= 2 && "tun".equals(fields[0]) && "direct".equals(fields[1])) {
                     if (fields.length != 3) {
                         stopConnection("Invalid IP split-tunneling rule.");
@@ -150,6 +165,7 @@ public final class FoxholeVpnService extends VpnService {
                 builder.addDisallowedApplication(getPackageName());
             }
             if (Build.VERSION.SDK_INT >= 29) builder.setBlocking(false);
+            if (stopping) return;
             tunnel = builder.establish();
             if (tunnel == null) {
                 stopConnection("Android did not allow the VPN connection.");
@@ -160,6 +176,7 @@ public final class FoxholeVpnService extends VpnService {
                 stopConnection("Sign in to your Mozilla account again.");
                 return;
             }
+            if (stopping) return;
             String result = NativeCore.connect(sessionToken, country, routingRules, tunnel.getFd());
             sessionToken = "";
             if (result == null || result.startsWith("ERR:")) {
@@ -172,21 +189,24 @@ public final class FoxholeVpnService extends VpnService {
                 stopConnection("The VPN engine could not connect.");
                 return;
             }
-            String label = status.optString("country", "Connected");
-            connected = true;
-            starting = false;
-            activeCountry = label;
-            activeCountryCode = status.optString("countryCode", "");
-            activeIp = status.optString("ip", "");
-            activePlace = status.optString("place", "");
-            activeNetwork = status.optString("network", "");
-            activeSinceMillis = System.currentTimeMillis();
-            downloadBytes = uploadBytes = downloadRate = uploadRate = 0;
-            previousDownloadBytes = previousUploadBytes = 0;
-            previousTrafficSampleAt = SystemClock.elapsedRealtime();
-            updateNotification("Connected · " + label);
-            broadcast(label, null, activeIp, activePlace, activeNetwork);
-            main.postDelayed(monitorEngine, 1500);
+            main.post(() -> {
+                if (stopping) return;
+                String label = status.optString("country", "Connected");
+                activeCountry = label;
+                activeCountryCode = status.optString("countryCode", "");
+                activeIp = status.optString("ip", "");
+                activePlace = status.optString("place", "");
+                activeNetwork = status.optString("network", "");
+                activeSinceMillis = System.currentTimeMillis();
+                downloadBytes = uploadBytes = downloadRate = uploadRate = 0;
+                previousDownloadBytes = previousUploadBytes = 0;
+                previousTrafficSampleAt = SystemClock.elapsedRealtime();
+                connected = true;
+                starting = false;
+                updateNotification("Connected · " + label);
+                broadcast(label, null, activeIp, activePlace, activeNetwork);
+                main.postDelayed(monitorEngine, 1500);
+            });
         } catch (Exception error) {
             stopConnection("Could not start the VPN. Check the connection and try again.");
         }
@@ -250,28 +270,32 @@ public final class FoxholeVpnService extends VpnService {
     }
 
     private void stopConnection(String error) {
+        if (Looper.myLooper() != main.getLooper()) {
+            main.post(() -> stopConnection(error));
+            return;
+        }
         if (stopping) return;
         stopping = true;
+        disconnecting = true;
+        NativeCore.setStartCancelled(true);
+        main.removeCallbacks(monitorEngine);
+        connected = false;
+        starting = false;
+        activeCountry = activeCountryCode = activeIp = activePlace = activeNetwork = "";
+        activeSinceMillis = 0;
+        downloadBytes = uploadBytes = downloadRate = uploadRate = 0;
+        broadcast(null, error, null, null, null);
         worker.execute(() -> {
             try { NativeCore.disconnect(); } catch (Throwable ignored) {}
             ParcelFileDescriptor active = tunnel;
             tunnel = null;
             if (active != null) try { active.close(); } catch (Exception ignored) {}
-            connected = false;
-            starting = false;
-            activeCountry = "";
-            activeCountryCode = "";
-            activeIp = "";
-            activePlace = "";
-            activeNetwork = "";
-            activeSinceMillis = 0;
-            downloadBytes = uploadBytes = downloadRate = uploadRate = 0;
-            previousDownloadBytes = previousUploadBytes = previousTrafficSampleAt = 0;
-            main.removeCallbacks(monitorEngine);
-            broadcast(null, error, null, null, null);
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
-            stopping = false;
+            main.post(() -> {
+                disconnecting = false;
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                broadcast(null, null, null, null, null);
+            });
         });
     }
 
@@ -313,14 +337,11 @@ public final class FoxholeVpnService extends VpnService {
 
     @Override public void onRevoke() {
         stopConnection("Android stopped the VPN connection.");
-        super.onRevoke();
+
     }
 
     @Override public void onDestroy() {
-        main.removeCallbacks(monitorEngine);
-        ParcelFileDescriptor active = tunnel;
-        tunnel = null;
-        if (active != null) try { active.close(); } catch (Exception ignored) {}
+        stopConnection(null);
         worker.shutdown();
         super.onDestroy();
     }

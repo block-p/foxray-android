@@ -13,7 +13,15 @@ final class NativeCore {
     static native String status();
     static native String traffic();
     static native String refreshIp();
-    static native String regions();
+    static void configureRegionCache(android.content.Context context) {
+        setRegionCache(new java.io.File(context.getFilesDir(), "vpn-regions.json").getAbsolutePath());
+    }
+
+    private static native void setRegionCache(String path);
+    static native void setStartCancelled(boolean cancelled);
+    static native void beginRegionRefresh(long requestId);
+    static native void cancelRegionRefresh(long requestId);
+    static native String regions(long requestId);
     static native String pingLocations();
     static native String verifyFxASession(String sessionToken);
 }

@@ -19,15 +19,51 @@ pub struct Server {
     pub quarantined: bool,
 }
 
-pub fn fetch_countries() -> Result<Vec<Country>, String> {
-    let response = http::get(SERVERLIST_URL, &[])?;
+pub fn read_cache(path: &std::path::Path) -> Result<Vec<Country>, String> {
+    let bytes = std::fs::read(path).map_err(|_| "No saved VPN locations are available.")?;
+    parse_usable_countries(&bytes)
+}
+
+pub fn fetch_countries(
+    cache: Option<&std::path::Path>,
+    proxy: Option<std::net::SocketAddr>,
+) -> Result<Vec<Country>, String> {
+    let response = match proxy {
+        Some(proxy) => http::get_via_proxy_limited(SERVERLIST_URL, proxy, 4_000_000)?,
+        None => http::get(SERVERLIST_URL, &[])?,
+    };
     if !(200..300).contains(&response.status) {
         return Err(format!(
             "Could not load Mozilla's current server list (HTTP {}).",
             response.status
         ));
     }
-    parse_countries(&response.body)
+    let countries = parse_usable_countries(&response.body)?;
+    if let Some(path) = cache.filter(|_| !crate::operation::is_cancelled()) {
+        static CACHE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        if let Ok(_guard) = CACHE_WRITE.lock() {
+            let temp = path.with_extension("tmp");
+            if std::fs::write(&temp, &response.body).is_ok() {
+                let _ = std::fs::rename(temp, path);
+            }
+        }
+    }
+    Ok(countries)
+}
+
+fn parse_usable_countries(bytes: &[u8]) -> Result<Vec<Country>, String> {
+    let mut countries = parse_countries(bytes)?;
+    countries.retain(|country| {
+        country.code.len() == 2
+            && country.code.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && country.servers.iter().any(|server| {
+                !server.quarantined && server.hostname.ends_with(".fastly-masque.net")
+            })
+    });
+    if countries.is_empty() {
+        return Err("Mozilla's server list has no usable VPN locations.".into());
+    }
+    Ok(countries)
 }
 
 fn parse_countries(bytes: &[u8]) -> Result<Vec<Country>, String> {

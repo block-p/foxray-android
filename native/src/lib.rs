@@ -1,4 +1,5 @@
 mod account;
+mod operation;
 #[path = "shared/auth.rs"]
 mod auth;
 #[path = "shared/guardian.rs"]
@@ -37,6 +38,9 @@ struct Session {
 }
 
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
+static REGION_CACHE: OnceLock<std::path::PathBuf> = OnceLock::new();
+static START_CANCEL: Mutex<Option<CancellationToken>> = Mutex::new(None);
+static REGION_REFRESH: Mutex<Option<(i64, CancellationToken)>> = Mutex::new(None);
 static STARTING: AtomicBool = AtomicBool::new(false);
 
 fn session() -> &'static Mutex<Option<Session>> {
@@ -97,13 +101,11 @@ pub extern "system" fn Java_org_foxholers_app_NativeCore_status<'local>(
     _class: JClass<'local>,
 ) -> JString<'local> {
     let outcome = unowned.with_env(|env| -> jni::errors::Result<_> {
-        let value = session()
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().and_then(|session| {
-                session.failed.lock().ok()?.clone().or_else(|| session.proxy.failure())
-            }))
-            .unwrap_or_default();
+        let value = session().lock().ok().and_then(|guard| guard.as_ref().map(|active| {
+            active.failed.lock().ok().and_then(|error| error.clone())
+                .or_else(|| active.proxy.failure())
+                .unwrap_or_default()
+        })).unwrap_or_else(|| "The VPN tunnel is no longer running.".into());
         env.new_string(value)
     });
     outcome.resolve::<jni::errors::LogErrorAndDefault>()
@@ -158,34 +160,104 @@ pub extern "system" fn Java_org_foxholers_app_NativeCore_pingLocations<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_foxholers_app_NativeCore_setRegionCache<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    env.with_env(|_| -> jni::errors::Result<()> {
+        let path = std::path::PathBuf::from(path.to_string());
+        #[cfg(target_os = "android")]
+        if let Some(parent) = path.parent() {
+            routing::set_app_files(parent.to_owned());
+        }
+        let _ = REGION_CACHE.set(path);
+        Ok(())
+    }).resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_foxholers_app_NativeCore_setStartCancelled<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    cancelled: jni::sys::jboolean,
+) {
+    if let Ok(mut state) = START_CANCEL.lock() {
+        if cancelled {
+            if let Some(token) = state.as_ref() { token.cancel(); }
+        } else {
+            *state = Some(CancellationToken::new());
+        }
+    }
+}
+
+fn start_checkpoint() -> Result<(), String> {
+    if operation::is_cancelled() {
+        Err("Connection cancelled.".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn read_countries() -> Result<Vec<serverlist::Country>, String> {
+    let path = REGION_CACHE.get().ok_or("No saved VPN locations are available.")?;
+    serverlist::read_cache(path)
+}
+
+fn refresh_countries() -> Result<Vec<serverlist::Country>, String> {
+    let proxy = session().lock().ok().and_then(|guard| guard.as_ref().map(|active| active.proxy.local));
+    serverlist::fetch_countries(REGION_CACHE.get().map(|path| path.as_path()), proxy)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_foxholers_app_NativeCore_beginRegionRefresh<'local>(
+    _env: EnvUnowned<'local>, _class: JClass<'local>, id: jni::sys::jlong,
+) {
+    if let Ok(mut refresh) = REGION_REFRESH.lock() {
+        if let Some((_, previous)) = refresh.replace((id, CancellationToken::new())) {
+            previous.cancel();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_foxholers_app_NativeCore_cancelRegionRefresh<'local>(
+    _env: EnvUnowned<'local>, _class: JClass<'local>, id: jni::sys::jlong,
+) {
+    if let Ok(mut refresh) = REGION_REFRESH.lock() {
+        if refresh.as_ref().is_some_and(|(active, _)| *active == id) {
+            if let Some((_, token)) = refresh.take() { token.cancel(); }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_foxholers_app_NativeCore_regions<'local>(
     mut unowned: EnvUnowned<'local>,
     _class: JClass<'local>,
+    request_id: jni::sys::jlong,
 ) -> JString<'local> {
     let outcome = unowned.with_env(|env| -> jni::errors::Result<_> {
-        let result = serverlist::fetch_countries()
-            .map(|countries| {
-                serde_json::Value::Array(
-                    countries
-                        .into_iter()
-                        .filter(|country| {
-                            country.servers.iter().any(|server| {
-                                !server.quarantined
-                                    && server.hostname.ends_with(".fastly-masque.net")
-                            })
-                        })
-                        .map(|country| {
-                            serde_json::json!({
-                                "code": country.code,
-                                "name": country.name,
-                                "locked": country.locked,
-                            })
-                        })
-                        .collect(),
-                )
-                .to_string()
-            })
-            .unwrap_or_else(|error| format!("ERR:{error}"));
+        let countries = if request_id == 0 {
+            read_countries()
+        } else {
+            let token = REGION_REFRESH.lock().ok().and_then(|refresh| {
+                refresh.as_ref().filter(|(id, _)| *id == request_id).map(|(_, token)| token.clone())
+            });
+            match token {
+                Some(token) => operation::with(token, refresh_countries),
+                None => Err("Region refresh was cancelled.".into()),
+            }
+        };
+        let result = countries.map(|countries| {
+            serde_json::Value::Array(countries.into_iter().map(|country| {
+                serde_json::json!({
+                    "code": country.code,
+                    "name": country.name,
+                    "locked": country.locked,
+                })
+            }).collect()).to_string()
+        }).unwrap_or_else(|error| format!("ERR:{error}"));
         env.new_string(result)
     });
     outcome.resolve::<jni::errors::LogErrorAndDefault>()
@@ -216,7 +288,8 @@ fn connect(token: String, country: String, routing_rules: String, tun_fd: i32) -
     if STARTING.swap(true, Ordering::AcqRel) {
         return "ERR:VPN is already starting.".into();
     }
-    let result = connect_inner(token, country, routing_rules, tun_fd);
+    let cancellation = START_CANCEL.lock().ok().and_then(|state| state.clone()).unwrap_or_default();
+    let result = operation::with(cancellation, || connect_inner(token, country, routing_rules, tun_fd));
     STARTING.store(false, Ordering::Release);
     result.unwrap_or_else(|message| format!("ERR:{message}"))
 }
@@ -225,8 +298,15 @@ fn connect_inner(token: String, country: String, routing_rules: String, tun_fd: 
     if session().lock().map_err(|_| "VPN session state is unavailable.")?.is_some() {
         return Err("VPN is already connected.".into());
     }
+    start_checkpoint()?;
+    let countries = match read_countries() {
+        Ok(countries) if country == "fastest" || country.is_empty()
+            || countries.iter().any(|place| place.code == country) => countries,
+        _ => refresh_countries()?,
+    };
+    start_checkpoint()?;
     let rules = routing::Rules::parse(&routing_rules)?.load_shield_domains()?;
-    let countries = serverlist::fetch_countries()?;
+    start_checkpoint()?;
     let mut candidates = Vec::new();
     for place in &countries {
         if !country.is_empty() && country != "fastest" && place.code != country {
@@ -251,6 +331,7 @@ fn connect_inner(token: String, country: String, routing_rules: String, tun_fd: 
     let timings = network::rank_endpoints(
         candidates.iter().map(|(host, port, _, _)| (host.clone(), *port, None)).collect(),
     );
+    start_checkpoint()?;
     let best = timings.first().map(|(index, _)| *index)
         .ok_or("Could not reach a Firefox VPN server. Check the internet connection and try again.")?;
     let (hostname, port, display_name, code) = candidates.swap_remove(best);
@@ -263,6 +344,7 @@ fn connect_inner(token: String, country: String, routing_rules: String, tun_fd: 
         rules,
         false,
     )?;
+    start_checkpoint()?;
     let ip = vpn_proxy.initial_ip.as_ref().map(|info| info.address.to_string()).unwrap_or_default();
     let place = vpn_proxy.initial_ip.as_ref().map(|info| info.place.clone()).unwrap_or_default();
     let network = vpn_proxy.initial_ip.as_ref().map(|info| info.network.clone()).unwrap_or_default();
@@ -295,10 +377,12 @@ fn connect_inner(token: String, country: String, routing_rules: String, tun_fd: 
                     return;
                 }
             };
-            if let Err(error) = runtime.block_on(tun2proxy::general_run_async(args, 1500, false, worker_stop)) {
-                if let Ok(mut stored) = worker_failed.lock() {
-                    *stored = Some(format!("VPN tunnel stopped: {error}"));
-                }
+            let result = runtime.block_on(tun2proxy::general_run_async(args, 1500, false, worker_stop.clone()));
+            if !worker_stop.is_cancelled() && let Ok(mut stored) = worker_failed.lock() {
+                *stored = Some(match result {
+                    Ok(_) => "The VPN tunnel stopped unexpectedly.".to_owned(),
+                    Err(error) => format!("VPN tunnel stopped: {error}"),
+                });
             }
         })
         .map_err(|_| "Could not start the VPN tunnel thread.")?;
@@ -320,7 +404,7 @@ fn connect_inner(token: String, country: String, routing_rules: String, tun_fd: 
 }
 
 fn ping_locations() -> String {
-    let Ok(countries) = serverlist::fetch_countries() else { return "[]".into(); };
+    let Ok(countries) = read_countries().or_else(|_| refresh_countries()) else { return "[]".into(); };
     let mut endpoints = Vec::new();
     let mut owners = Vec::new();
     for country in &countries {
@@ -353,6 +437,7 @@ fn ping_locations() -> String {
 fn disconnect() -> String {
     let Ok(mut guard) = session().lock() else { return "ERR:VPN session state is unavailable.".into(); };
     let Some(mut active) = guard.take() else { return "".into(); };
+    drop(guard);
     active.stop.cancel();
     if let Some(worker) = active.worker.take() {
         let _ = worker.join();

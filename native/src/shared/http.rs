@@ -9,6 +9,10 @@ pub fn get_via_proxy(url: &str, proxy: SocketAddr) -> Result<Response, String> {
     request("GET", url, &[], None, Some(proxy), None, 65_536)
 }
 
+pub fn get_via_proxy_limited(url: &str, proxy: SocketAddr, limit: usize) -> Result<Response, String> {
+    request("GET", url, &[], None, Some(proxy), None, limit)
+}
+
 pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Response, String> {
     get_limited(url, headers, 4_000_000)
 }
@@ -76,11 +80,11 @@ fn request(
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|_| "Invalid HTTPS server name.".to_owned())?;
 
-    let (result, unclean_close) = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| "Could not start the HTTPS request.".to_owned())?
-        .block_on(async {
+        .map_err(|_| "Could not start the HTTPS request.".to_owned())?;
+    let response = runtime.block_on(crate::operation::until_cancelled(async {
             timeout(Duration::from_secs(22), async {
                 let stream = if let Some(proxy) = proxy {
                     let mut stream = TcpStream::connect(proxy).await?;
@@ -156,7 +160,9 @@ fn request(
             })
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTPS request timed out."))?
-        })
+        }));
+    runtime.shutdown_background();
+    let (result, unclean_close) = response.ok_or("HTTPS request was cancelled.")?
         .map_err(|error| format!("HTTPS request failed: {error}"))?;
 
     parse_response(&result, unclean_close, limit)

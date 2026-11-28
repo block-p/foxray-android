@@ -137,7 +137,7 @@ public final class SignInActivity extends Activity {
         });
         LinearLayout.LayoutParams webParams = new LinearLayout.LayoutParams(-1, 0, 1);
         root.addView(web, webParams);
-        setContentView(root);
+        SafeContent.set(this, root);
 
         web.clearCache(true);
         CookieManager cookies = CookieManager.getInstance();

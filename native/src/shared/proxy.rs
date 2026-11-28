@@ -111,7 +111,7 @@ impl Proxy {
         let udp_tls = TlsConnector::from(Arc::new(udp_config));
         let tls = TlsConnector::from(Arc::new(config));
         let name = ServerName::try_from(server.hostname.clone()).map_err(|e| e.to_string())?;
-        let (upstream, listener) = rt.block_on(async {
+        let connection = rt.block_on(crate::operation::until_cancelled(async {
             let addresses = tokio::time::timeout(
                 Duration::from_secs(6),
                 tokio::net::lookup_host((server.hostname.as_str(), server.port)),
@@ -159,7 +159,17 @@ impl Proxy {
                 }
             }
             Err("Could not establish TLS with the selected VPN server.".to_owned())
-        })?;
+        }));
+        let (upstream, listener) = match connection {
+            Some(Ok(connection)) => connection,
+            error => {
+                rt.shutdown_background();
+                return Err(match error {
+                    Some(Err(error)) => error,
+                    _ => "Connection cancelled.".into(),
+                });
+            }
+        };
         let local = listener.local_addr().map_err(|e| e.to_string())?;
         let (stop, stop_rx) = oneshot::channel();
         let traffic = Arc::new(Traffic::default());

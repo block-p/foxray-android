@@ -290,7 +290,20 @@ pub fn parse_bypass(value: &str) -> Result<IpCidr, String> {
     Ok(cidr)
 }
 
+#[cfg(target_os = "android")]
+static APP_FILES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_app_files(path: PathBuf) {
+    let _ = APP_FILES.set(path);
+}
+
 pub fn config_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "android")]
+    if let Some(path) = APP_FILES.get() {
+        return Ok(path.clone());
+    }
+
     #[cfg(target_os = "windows")]
     let platform_config = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
