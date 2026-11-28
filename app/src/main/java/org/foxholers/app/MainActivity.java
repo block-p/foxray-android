@@ -75,7 +75,11 @@ public final class MainActivity extends Activity {
     private TextView updateTitle, updateSubtitle;
     private Button updateAction;
     private AppUpdater.ReleaseInfo availableUpdate;
-    private java.io.File pendingInstallApk;
+    private AppUpdater.ReadyUpdate readyUpdate;
+    private boolean updateStateLoaded;
+    private boolean resumed;
+    private static final String UPDATE_STORE = "app_update";
+    private static final String PENDING_UPDATE = "pending_version";
     private AppUpdater.DownloadCancellation activeDownload;
     private ImageView accountButton, currentFlag, appUsageChevron, appUsageRefreshIcon, locationsRefreshIcon, ipRefreshIcon;
     private FrameLayout appUsageRefreshButton, locationsRefreshButton, ipRefreshButton;
@@ -415,16 +419,75 @@ public final class MainActivity extends Activity {
 
     private void checkForUpdate() {
         updateWorker.execute(() -> {
+            AppUpdater.ReadyUpdate saved = AppUpdater.findDownloadedUpdate(this);
+            AppUpdater.ReleaseInfo deferred = AppUpdater.releaseForVersion(
+                getSharedPreferences(UPDATE_STORE, MODE_PRIVATE).getString(PENDING_UPDATE, null));
+            boolean pending = deferred != null && AppUpdater.isNewer(deferred.version, AppUpdater.installedVersion(this));
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                readyUpdate = saved;
+                updateStateLoaded = true;
+                if (saved != null) showReadyUpdate();
+                else if (pending) {
+                    availableUpdate = deferred;
+                    updateTitle.setText("Update available · v" + deferred.version);
+                    updateSubtitle.setText("Allow installs from Foxhole to continue.");
+                    updateCard.setVisibility(View.VISIBLE);
+                }
+                resumePendingUpdate();
+            });
+            if (saved != null || pending) return;
             AppUpdater.ReleaseInfo info = AppUpdater.checkLatest(this);
             if (info == null) return;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 availableUpdate = info;
+                if (activeDownload != null || readyUpdate != null) return;
                 updateTitle.setText("Update available · v" + info.version);
                 updateSubtitle.setText("Installed v" + AppUpdater.installedVersion(this));
                 updateCard.setVisibility(View.VISIBLE);
             });
         });
+    }
+
+    private void showReadyUpdate() {
+        updateTitle.setText("Update ready · v" + readyUpdate.version);
+        updateSubtitle.setText("Downloaded. Ready to install.");
+        updateAction.setText("Install");
+        updateCard.setVisibility(View.VISIBLE);
+    }
+
+    private boolean requireInstallPermission(String version) {
+        if (AppUpdater.canInstallPackages(this)) return true;
+        boolean saved = getSharedPreferences(UPDATE_STORE, MODE_PRIVATE)
+            .edit().putString(PENDING_UPDATE, version).commit();
+        if (!saved) {
+            Toast.makeText(this, "Could not save the update state.", Toast.LENGTH_LONG).show();
+            return false;
+        }
+        updateSubtitle.setText("Allow installs from Foxhole, then return.");
+        try {
+            startActivity(AppUpdater.unknownSourcesIntent(this));
+        } catch (android.content.ActivityNotFoundException ignored) {
+            Toast.makeText(this, "Open Android settings to allow installs from Foxhole.", Toast.LENGTH_LONG).show();
+        }
+        return false;
+    }
+
+    private void resumePendingUpdate() {
+        if (!updateStateLoaded || !resumed || activeDownload != null || !AppUpdater.canInstallPackages(this)) return;
+        android.content.SharedPreferences prefs = getSharedPreferences(UPDATE_STORE, MODE_PRIVATE);
+        AppUpdater.ReleaseInfo pending = AppUpdater.releaseForVersion(prefs.getString(PENDING_UPDATE, null));
+        if (pending == null) return;
+        prefs.edit().remove(PENDING_UPDATE).apply();
+        if (readyUpdate != null && !AppUpdater.isNewer(pending.version, readyUpdate.version)) {
+            installReadyUpdate();
+        } else if (AppUpdater.isNewer(pending.version, AppUpdater.installedVersion(this))) {
+            availableUpdate = pending;
+            updateTitle.setText("Update available · v" + pending.version);
+            updateCard.setVisibility(View.VISIBLE);
+            startUpdate();
+        }
     }
 
     private void startUpdate() {
@@ -435,7 +498,12 @@ public final class MainActivity extends Activity {
             updateSubtitle.setText("Download cancelled");
             return;
         }
-        if (availableUpdate == null) return;
+        if (readyUpdate != null && readyUpdate.apk.isFile()) {
+            installReadyUpdate();
+            return;
+        }
+        readyUpdate = null;
+        if (availableUpdate == null || !requireInstallPermission(availableUpdate.version)) return;
         AppUpdater.DownloadCancellation download = new AppUpdater.DownloadCancellation();
         activeDownload = download;
         updateAction.setText("Cancel");
@@ -451,9 +519,9 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed() || activeDownload != download) return;
                     activeDownload = null;
-                    updateAction.setText("Update");
-                    updateSubtitle.setText("Ready to install v" + release.version);
-                    launchInstaller(apk);
+                    readyUpdate = new AppUpdater.ReadyUpdate(release.version, apk);
+                    showReadyUpdate();
+                    if (resumed) installReadyUpdate();
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
@@ -468,15 +536,15 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void launchInstaller(java.io.File apk) {
-        if (!AppUpdater.canInstallPackages(this)) {
-            pendingInstallApk = apk;
-            Toast.makeText(this, "Allow Foxhole to install updates, then return", Toast.LENGTH_LONG).show();
-            startActivity(AppUpdater.unknownSourcesIntent(this));
-            return;
+    private void installReadyUpdate() {
+        if (readyUpdate == null || !readyUpdate.apk.isFile()
+            || !requireInstallPermission(readyUpdate.version)) return;
+        getSharedPreferences(UPDATE_STORE, MODE_PRIVATE).edit().remove(PENDING_UPDATE).apply();
+        try {
+            startActivity(AppUpdater.installIntent(this, readyUpdate.apk));
+        } catch (android.content.ActivityNotFoundException ignored) {
+            Toast.makeText(this, "Android's package installer is unavailable.", Toast.LENGTH_LONG).show();
         }
-        pendingInstallApk = null;
-        startActivity(AppUpdater.installIntent(this, apk));
     }
 
     private LinearLayout column() {
@@ -1057,16 +1125,18 @@ public final class MainActivity extends Activity {
         super.onResume();
         syncVpnState();
         updateAccount();
-        if (pendingInstallApk != null && pendingInstallApk.exists() && AppUpdater.canInstallPackages(this)) {
-            java.io.File apk = pendingInstallApk;
-            pendingInstallApk = null;
-            launchInstaller(apk);
-        }
+        resumed = true;
+        resumePendingUpdate();
         if (appUsageExpanded && FoxholeVpnService.connected && !appUsageLoading) loadAppUsage();
         if (pendingConnect && AccountVault.load(this) != null) {
             pendingConnect = false;
             requestVpnPermission();
         }
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
     }
 
     @Override protected void onStart() {

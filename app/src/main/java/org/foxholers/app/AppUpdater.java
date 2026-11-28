@@ -33,6 +33,61 @@ final class AppUpdater {
         }
     }
 
+    static final class ReadyUpdate {
+        final String version;
+        final File apk;
+
+        ReadyUpdate(String version, File apk) {
+            this.version = version;
+            this.apk = apk;
+        }
+    }
+
+    private static final Pattern APK_NAME = Pattern.compile("foxhole-(\\d+\\.\\d+\\.\\d+)\\.apk");
+
+    private static File updateDirectory(Context context) {
+        return new File(context.getFilesDir(), "updates");
+    }
+
+    static ReleaseInfo releaseForVersion(String version) {
+        if (version == null || !version.matches("\\d+\\.\\d+\\.\\d+")) return null;
+        String apkUrl = RELEASES_URL + "/download/v" + version
+            + "/phone-and-TV-android-foxhole-" + version + ".apk";
+        return new ReleaseInfo(version, apkUrl);
+    }
+
+    static ReadyUpdate findDownloadedUpdate(Context context) {
+        String installed = installedVersion(context);
+        ReadyUpdate newest = null;
+        File persistent = updateDirectory(context);
+        // Older versions downloaded into cache before asking for installation permission.
+        for (File dir : new File[] { persistent, new File(context.getCacheDir(), "updates") }) {
+            File[] files = dir.listFiles();
+            if (files == null) continue;
+            for (File file : files) {
+                Matcher name = APK_NAME.matcher(file.getName());
+                if (!file.isFile() || !name.matches()) continue;
+                String version = name.group(1);
+                if (!isNewer(version, installed)) {
+                    file.delete();
+                    continue;
+                }
+                if (newest != null && !isNewer(version, newest.version)) continue;
+                try {
+                    verifyApk(context, file, version);
+                    if (!dir.equals(persistent) && (persistent.isDirectory() || persistent.mkdirs())) {
+                        File durableFile = new File(persistent, file.getName());
+                        if (file.renameTo(durableFile)) file = durableFile;
+                    }
+                    newest = new ReadyUpdate(version, file);
+                } catch (Exception ignored) {
+                    // A failed verification cannot turn into an install prompt.
+                }
+            }
+        }
+        return newest;
+    }
+
     interface ProgressListener {
         void onProgress(int percent);
     }
@@ -65,9 +120,7 @@ final class AppUpdater {
             if (!m.find()) return null;
             String latest = m.group(1);
             if (!isNewer(latest, installedVersion(context))) return null;
-            String apkUrl = RELEASES_URL + "/download/v" + latest
-                + "/phone-and-TV-android-foxhole-" + latest + ".apk";
-            return new ReleaseInfo(latest, apkUrl);
+            return releaseForVersion(latest);
         } catch (Exception ignored) {
             return null;
         } finally {
@@ -120,12 +173,20 @@ final class AppUpdater {
     static File downloadAndVerify(Context context, ReleaseInfo release, DownloadCancellation cancellation,
                                   ProgressListener listener) throws Exception {
         cancellation.check();
-        File dir = new File(context.getCacheDir(), "updates");
+        File dir = updateDirectory(context);
         if (!dir.exists() && !dir.mkdirs()) {
             throw new Exception("Could not create updates directory");
         }
         File part = new File(dir, "foxhole-" + release.version + ".part.apk");
         File target = new File(dir, "foxhole-" + release.version + ".apk");
+        if (target.isFile()) {
+            try {
+                verifyApk(context, target, release.version);
+                return target;
+            } catch (Exception ignored) {
+                // Restore an invalid saved download only by fetching it again.
+            }
+        }
 
         try {
             HttpURLConnection conn = openFollowingRedirects(release.apkUrl, context, cancellation);
@@ -156,7 +217,7 @@ final class AppUpdater {
                 conn.disconnect();
             }
             cancellation.check();
-            verifyApk(context, part);
+            verifyApk(context, part, release.version);
             cancellation.check();
             if (!part.renameTo(target)) throw new Exception("Could not finalize downloaded APK");
             return target;
@@ -200,7 +261,7 @@ final class AppUpdater {
     }
 
     @SuppressWarnings("deprecation")
-    private static void verifyApk(Context context, File apkFile) throws Exception {
+    private static void verifyApk(Context context, File apkFile, String version) throws Exception {
         PackageManager pm = context.getPackageManager();
         int flags = Build.VERSION.SDK_INT >= 28
             ? PackageManager.GET_SIGNING_CERTIFICATES
@@ -211,6 +272,12 @@ final class AppUpdater {
             throw new Exception("Downloaded APK is not Foxhole");
         }
         PackageInfo installed = pm.getPackageInfo(context.getPackageName(), flags);
+        long installedCode = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
+        long archiveCode = Build.VERSION.SDK_INT >= 28 ? archive.getLongVersionCode() : archive.versionCode;
+        if (!version.equals(archive.versionName) || archiveCode <= installedCode) {
+            apkFile.delete();
+            throw new Exception("Downloaded APK does not match the requested update");
+        }
         byte[] expectedDigest = signingDigest(installed);
         byte[] actualDigest = signingDigest(archive);
         if (expectedDigest == null || actualDigest == null || !Arrays.equals(expectedDigest, actualDigest)) {
