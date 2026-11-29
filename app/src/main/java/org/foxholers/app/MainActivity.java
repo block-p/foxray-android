@@ -116,8 +116,10 @@ public final class MainActivity extends Activity {
     private void syncVpnState() {
         boolean wasConnected = "Connected".equals(connectionState);
         if (FoxholeVpnService.connected) {
-            if (!wasConnected || !FoxholeVpnService.activeCountry.equals(current.getText().toString())) {
-                setConnectionHeader(FoxholeVpnService.activeCountry, FoxholeVpnService.activeCountryCode, true);
+            String label = (FoxholeVpnService.recovering ? "Reconnecting · " : "")
+                + FoxholeVpnService.activeCountry;
+            if (!wasConnected || !label.equals(current.getText().toString())) {
+                setConnectionHeader(label, FoxholeVpnService.activeCountryCode, true);
             }
             updateIp(FoxholeVpnService.activeIp, FoxholeVpnService.activePlace, FoxholeVpnService.activeNetwork);
             updateTraffic(FoxholeVpnService.downloadBytes, FoxholeVpnService.uploadBytes,

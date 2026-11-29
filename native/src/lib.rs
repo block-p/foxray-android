@@ -104,6 +104,7 @@ pub extern "system" fn Java_org_foxholers_app_NativeCore_status<'local>(
         let value = session().lock().ok().and_then(|guard| guard.as_ref().map(|active| {
             active.failed.lock().ok().and_then(|error| error.clone())
                 .or_else(|| active.proxy.failure())
+                .or_else(|| active.proxy.recovering().then(|| "RECOVERING".into()))
                 .unwrap_or_default()
         })).unwrap_or_else(|| "The VPN tunnel is no longer running.".into());
         env.new_string(value)

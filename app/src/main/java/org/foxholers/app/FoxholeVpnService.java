@@ -38,6 +38,7 @@ public final class FoxholeVpnService extends VpnService {
     static volatile boolean connected;
     static volatile boolean starting;
     static volatile boolean disconnecting;
+    static volatile boolean recovering;
     static volatile String activeCountry = "";
     static volatile String activeCountryCode = "";
     static volatile String activeIp = "";
@@ -51,6 +52,7 @@ public final class FoxholeVpnService extends VpnService {
     private long previousDownloadBytes;
     private long previousUploadBytes;
     private long previousTrafficSampleAt;
+    private long recoveryStartedAt;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable monitorEngine = new Runnable() {
         @Override public void run() {
@@ -58,8 +60,19 @@ public final class FoxholeVpnService extends VpnService {
             String error;
             try { error = NativeCore.status(); }
             catch (Throwable ignored) { error = "The VPN engine stopped unexpectedly."; }
-            if (error != null && !error.isEmpty()) stopConnection(error);
+            boolean recoveringNow = "RECOVERING".equals(error);
+            if (recoveringNow && recoveryStartedAt == 0) recoveryStartedAt = SystemClock.elapsedRealtime();
+            if (!recoveringNow) recoveryStartedAt = 0;
+            if (recoveringNow && SystemClock.elapsedRealtime() - recoveryStartedAt >= 180_000) {
+                stopConnection("Connection lost after repeated reconnect attempts.");
+            } else if (error != null && !error.isEmpty() && !recoveringNow) stopConnection(error);
             else {
+                if (recovering != recoveringNow) {
+                    recovering = recoveringNow;
+                    updateNotification(recovering ? "Reconnecting · " + activeCountry : activeCountry);
+                    broadcast(activeCountry, null, activeIp, activePlace, activeNetwork);
+                    if (!recovering) refreshRecoveredIp();
+                }
                 sampleTraffic();
                 main.postDelayed(this, 1500);
             }
@@ -280,6 +293,7 @@ public final class FoxholeVpnService extends VpnService {
         NativeCore.setStartCancelled(true);
         main.removeCallbacks(monitorEngine);
         connected = false;
+        recovering = false;
         starting = false;
         activeCountry = activeCountryCode = activeIp = activePlace = activeNetwork = "";
         activeSinceMillis = 0;
@@ -293,6 +307,20 @@ public final class FoxholeVpnService extends VpnService {
             main.post(() -> {
                 disconnecting = false;
                 stopForeground(STOP_FOREGROUND_REMOVE);
+                if (error != null) {
+                    Notification failure = new Notification.Builder(this, CHANNEL)
+                        .setSmallIcon(R.drawable.ic_vpn)
+                        .setContentTitle("Foxhole disconnected")
+                        .setContentText(error)
+                        .setAutoCancel(true)
+                        .setContentIntent(PendingIntent.getActivity(this, 1,
+                            new Intent(this, MainActivity.class),
+                            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
+                        .build();
+                    getSystemService(NotificationManager.class).notify(13, failure);
+                }
+                android.service.quicksettings.TileService.requestListeningState(this,
+                    new android.content.ComponentName(this, FoxholeTileService.class));
                 stopSelf();
                 broadcast(null, null, null, null, null);
             });
@@ -301,6 +329,8 @@ public final class FoxholeVpnService extends VpnService {
 
     private void broadcast(String country, String error, String ip, String place, String network) {
         Intent state = new Intent(ACTION_STATE).setPackage(getPackageName());
+        android.service.quicksettings.TileService.requestListeningState(this,
+            new android.content.ComponentName(this, FoxholeTileService.class));
         state.putExtra("connected", country != null);
         if (country != null) state.putExtra(EXTRA_COUNTRY, country);
         if (country != null) state.putExtra(EXTRA_COUNTRY_CODE, activeCountryCode);
@@ -313,6 +343,25 @@ public final class FoxholeVpnService extends VpnService {
         state.putExtra("download_rate", downloadRate);
         state.putExtra("upload_rate", uploadRate);
         sendBroadcast(state);
+    }
+
+    private void refreshRecoveredIp() {
+        ParcelFileDescriptor currentTunnel = tunnel;
+        worker.execute(() -> {
+            try {
+                JSONObject info = new JSONObject(NativeCore.refreshIp());
+                if (!info.has("ip")) return;
+                main.post(() -> {
+                    if (stopping || recovering || !connected || tunnel != currentTunnel) return;
+                    activeIp = info.optString("ip", "");
+                    activePlace = info.optString("place", "");
+                    activeNetwork = info.optString("network", "");
+                    broadcast(activeCountry, null, activeIp, activePlace, activeNetwork);
+                });
+            } catch (Exception ignored) {
+                // IP metadata is optional after connectivity has already been verified.
+            }
+        });
     }
 
     private void sampleTraffic() {
