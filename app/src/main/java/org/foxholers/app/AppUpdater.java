@@ -102,30 +102,33 @@ final class AppUpdater {
     }
 
     static ReleaseInfo checkLatest(Context context) {
-        HttpURLConnection conn = null;
         try {
             URL url = new URL(RELEASES_URL + "/latest");
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(10000);
-            conn.setRequestProperty("User-Agent", "Foxhole-Android/" + installedVersion(context));
-            int code = conn.getResponseCode();
-            String location = conn.getHeaderField("Location");
-            String target = (code >= 300 && code < 400 && location != null)
-                ? location
-                : conn.getURL().toString();
-            Matcher m = TAG_VERSION.matcher(target);
-            if (!m.find()) return null;
-            String latest = m.group(1);
-            if (!isNewer(latest, installedVersion(context))) return null;
-            return releaseForVersion(latest);
+            for (int i = 0; i < 6; i++) {
+                if (!"https".equalsIgnoreCase(url.getProtocol())
+                    || !"github.com".equalsIgnoreCase(url.getHost())) return null;
+                Matcher match = TAG_VERSION.matcher(url.getPath());
+                if (match.find()) {
+                    String latest = match.group(1);
+                    return isNewer(latest, installedVersion(context)) ? releaseForVersion(latest) : null;
+                }
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                try {
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(10000);
+                    conn.setRequestProperty("User-Agent", "Foxray-Android/" + installedVersion(context));
+                    int code = conn.getResponseCode();
+                    String location = conn.getHeaderField("Location");
+                    if (code < 300 || code >= 400 || location == null) return null;
+                    url = new URL(url, location);
+                } finally {
+                    conn.disconnect();
+                }
+            }
         } catch (Exception ignored) {
-            return null;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+        return null;
     }
 
     static boolean isNewer(String candidate, String current) {
