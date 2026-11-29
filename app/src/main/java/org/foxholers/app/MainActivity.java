@@ -203,10 +203,10 @@ public final class MainActivity extends Activity {
         logo.setGravity(Gravity.CENTER);
         logo.setBackground(shape(0xffa8ed68, 0xffa8ed68, 12));
         header.addView(logo, size(38, 38));
-        TextView brand = text("foxhole", 20);
+        TextView brand = text("foxray", 20);
         brand.setTypeface(null, Typeface.BOLD);
         android.text.SpannableString brandLabel = new android.text.SpannableString(
-            "foxhole  v" + AppUpdater.installedVersion(this));
+            "foxray  v" + AppUpdater.installedVersion(this));
         brandLabel.setSpan(new android.text.style.RelativeSizeSpan(0.55f), 9, brandLabel.length(), 0);
         brandLabel.setSpan(new android.text.style.ForegroundColorSpan(0xff929b94), 9, brandLabel.length(), 0);
         brand.setText(brandLabel);
@@ -440,7 +440,7 @@ public final class MainActivity extends Activity {
                 else if (pending) {
                     availableUpdate = deferred;
                     updateTitle.setText("Update available · v" + deferred.version);
-                    updateSubtitle.setText("Allow installs from Foxhole to continue.");
+                    updateSubtitle.setText("Allow installs from Foxray to continue.");
                     updateCard.setVisibility(View.VISIBLE);
                 }
                 resumePendingUpdate();
@@ -474,11 +474,11 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "Could not save the update state.", Toast.LENGTH_LONG).show();
             return false;
         }
-        updateSubtitle.setText("Allow installs from Foxhole, then return.");
+        updateSubtitle.setText("Allow installs from Foxray, then return.");
         try {
             startActivity(AppUpdater.unknownSourcesIntent(this));
         } catch (android.content.ActivityNotFoundException ignored) {
-            Toast.makeText(this, "Open Android settings to allow installs from Foxhole.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Open Android settings to allow installs from Foxray.", Toast.LENGTH_LONG).show();
         }
         return false;
     }

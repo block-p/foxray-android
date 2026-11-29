@@ -208,7 +208,7 @@ public final class SignInActivity extends Activity {
                 saveAccount();
             } else {
                 if (verificationOverlay.getVisibility() != View.VISIBLE) {
-                    message.setText("Confirm your Mozilla account. Foxhole is checking its status…");
+                    message.setText("Confirm your Mozilla account. Foxray is checking its status…");
                 }
                 verifyUntil = System.currentTimeMillis() + 120_000;
                 checkSession();
@@ -284,7 +284,7 @@ public final class SignInActivity extends Activity {
             finish();
         } catch (Exception error) {
             hideVerificationOverlay();
-            message.setText("Foxhole could not securely save this account.");
+            message.setText("Foxray could not securely save this account.");
         }
     }
 

@@ -269,7 +269,7 @@ final class AppUpdater {
         PackageInfo archive = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
         if (archive == null || !context.getPackageName().equals(archive.packageName)) {
             apkFile.delete();
-            throw new Exception("Downloaded APK is not Foxhole");
+            throw new Exception("Downloaded APK is not Foxray");
         }
         PackageInfo installed = pm.getPackageInfo(context.getPackageName(), flags);
         long installedCode = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;

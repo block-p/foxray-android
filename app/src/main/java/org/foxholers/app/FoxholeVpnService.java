@@ -128,7 +128,7 @@ public final class FoxholeVpnService extends VpnService {
                 return;
             }
             Builder builder = new Builder()
-                .setSession("Foxhole VPN")
+                .setSession("Foxray VPN")
                 .setMtu(1500)
                 .addAddress("198.18.0.1", 32)
                 .addRoute("0.0.0.0", 0)
@@ -270,7 +270,7 @@ public final class FoxholeVpnService extends VpnService {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_vpn)
-            .setContentTitle("Foxhole VPN")
+            .setContentTitle("Foxray VPN")
             .setContentText(text)
             .setContentIntent(content)
             .setOngoing(true)
@@ -310,7 +310,7 @@ public final class FoxholeVpnService extends VpnService {
                 if (error != null) {
                     Notification failure = new Notification.Builder(this, CHANNEL)
                         .setSmallIcon(R.drawable.ic_vpn)
-                        .setContentTitle("Foxhole disconnected")
+                        .setContentTitle("Foxray disconnected")
                         .setContentText(error)
                         .setAutoCancel(true)
                         .setContentIntent(PendingIntent.getActivity(this, 1,
