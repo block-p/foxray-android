@@ -54,7 +54,7 @@
             </intent-filter>
         </service>
         <activity android:name=".TileConnectActivity" android:exported="false"
-            android:theme="@android:style/Theme.Material.Translucent.NoTitleBar" />
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <service android:name=".FoxholeTileService" android:exported="true"
             android:icon="@drawable/ic_vpn" android:label="Foxhole VPN"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
