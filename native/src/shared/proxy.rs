@@ -41,7 +41,7 @@ pub fn local_bind(ip: &str, port: &str) -> Result<SocketAddr, String> {
         .parse::<IpAddr>()
         .map_err(|_| "Enter a valid loopback IP address (127.x.x.x or ::1).".to_owned())?;
     if !ip.is_loopback() {
-        return Err("Foxhole only binds the local proxy to loopback addresses for safety.".into());
+        return Err("Foxray only binds the local proxy to loopback addresses for safety.".into());
     }
     let port = port
         .parse::<u16>()
@@ -196,7 +196,14 @@ impl Proxy {
         let worker = thread::Builder::new()
             .name("foxhole-proxy".into())
             .spawn(move || {
-                rt.block_on(run(listener, state, account, stop_rx, worker_failure, worker_recovering));
+                rt.block_on(run(
+                    listener,
+                    state,
+                    account,
+                    stop_rx,
+                    worker_failure,
+                    worker_recovering,
+                ));
                 rt.shutdown_background();
             })
             .map_err(|e| e.to_string())?;
@@ -347,11 +354,19 @@ async fn run(
         }
     }
     let traffic = &upstream.traffic;
-    let drops = traffic.udp_queue_drops.load(std::sync::atomic::Ordering::Relaxed);
-    let timeouts = traffic.udp_timeouts.load(std::sync::atomic::Ordering::Relaxed);
-    let rejections = traffic.udp_rejections.load(std::sync::atomic::Ordering::Relaxed);
+    let drops = traffic
+        .udp_queue_drops
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let timeouts = traffic
+        .udp_timeouts
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let rejections = traffic
+        .udp_rejections
+        .load(std::sync::atomic::Ordering::Relaxed);
     if drops != 0 || timeouts != 0 || rejections != 0 {
-        eprintln!("Foxhole UDP: queue drops={drops}, setup timeouts={timeouts}, upstream rejections={rejections}");
+        eprintln!(
+            "Foxray UDP: queue drops={drops}, setup timeouts={timeouts}, upstream rejections={rejections}"
+        );
     }
 }
 
@@ -366,7 +381,10 @@ async fn probe(upstream: &Upstream) -> bool {
             let headers = read_headers(&mut origin, Vec::new()).await?;
             Ok::<_, io::Error>(headers.starts_with(b"HTTP/1."))
         };
-        if matches!(tokio::time::timeout(Duration::from_secs(5), check).await, Ok(Ok(true))) {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(5), check).await,
+            Ok(Ok(true))
+        ) {
             return true;
         }
     }

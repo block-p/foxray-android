@@ -158,7 +158,7 @@ public final class AppRoutingActivity extends Activity {
 
     private void buildSettingsSections() {
         appList.addView(sectionHeader("Kill Switch"));
-        TextView killSwitchNote = text("In Android VPN settings, open Foxhole and enable Always-on VPN and Block connections without VPN. This also blocks apps excluded by split tunneling.", 12);
+        TextView killSwitchNote = text("In Android VPN settings, open Foxray and enable Always-on VPN and Block connections without VPN. This also blocks apps excluded by split tunneling.", 12);
         killSwitchNote.setTextColor(0xff929b94);
         appList.addView(killSwitchNote, size(-1, -2));
         Button vpnSettings = actionButton("Android VPN settings", false);
@@ -420,7 +420,7 @@ public final class AppRoutingActivity extends Activity {
             new int[] { 0xffa8ed68, 0xff929b94 }
         ));
         check.setChecked(selectedPackages.contains(packageName));
-        check.setContentDescription("Use " + app.label + " with Foxhole VPN");
+        check.setContentDescription("Use " + app.label + " with Foxray VPN");
         check.setOnCheckedChangeListener((button, checked) -> {
             if (checked) selectedPackages.add(packageName);
             else selectedPackages.remove(packageName);
@@ -468,7 +468,7 @@ public final class AppRoutingActivity extends Activity {
         if (modeNote == null || splitSwitch == null) return;
         modeNote.setText(splitSwitch.isChecked()
             ? "On: checked apps use VPN; others bypass it."
-            : "Off: all apps use VPN. Foxhole stays outside.");
+            : "Off: all apps use VPN. Foxray stays outside.");
     }
 
     private Button actionButton(String label, boolean primary) {

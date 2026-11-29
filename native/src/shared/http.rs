@@ -8,7 +8,9 @@ pub fn with_renewal_proxy<T>(proxy: SocketAddr, action: impl FnOnce() -> T) -> T
     RENEWAL_PROXY.with(|slot| {
         struct Restore<'a>(&'a std::cell::Cell<Option<SocketAddr>>, Option<SocketAddr>);
         impl Drop for Restore<'_> {
-            fn drop(&mut self) { self.0.set(self.1); }
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
         }
         let _restore = Restore(slot, slot.replace(Some(proxy)));
         action()
@@ -24,7 +26,11 @@ pub fn get_via_proxy(url: &str, proxy: SocketAddr) -> Result<Response, String> {
     request("GET", url, &[], None, Some(proxy), None, 65_536)
 }
 
-pub fn get_via_proxy_limited(url: &str, proxy: SocketAddr, limit: usize) -> Result<Response, String> {
+pub fn get_via_proxy_limited(
+    url: &str,
+    proxy: SocketAddr,
+    limit: usize,
+) -> Result<Response, String> {
     request("GET", url, &[], None, Some(proxy), None, limit)
 }
 
@@ -33,7 +39,15 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Response, String> {
 }
 
 pub fn post_json(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, String> {
-    request("POST", url, headers, Some(body), renewal_proxy(), None, 4_000_000)
+    request(
+        "POST",
+        url,
+        headers,
+        Some(body),
+        renewal_proxy(),
+        None,
+        4_000_000,
+    )
 }
 
 pub fn get_limited(url: &str, headers: &[(&str, &str)], limit: usize) -> Result<Response, String> {
@@ -181,7 +195,8 @@ fn request(
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTPS request timed out."))?
         }));
     runtime.shutdown_background();
-    let (result, unclean_close) = response.ok_or("HTTPS request was cancelled.")?
+    let (result, unclean_close) = response
+        .ok_or("HTTPS request was cancelled.")?
         .map_err(|error| format!("HTTPS request failed: {error}"))?;
 
     parse_response(&result, unclean_close, limit)

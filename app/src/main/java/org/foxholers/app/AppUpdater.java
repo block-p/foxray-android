@@ -43,7 +43,7 @@ final class AppUpdater {
         }
     }
 
-    private static final Pattern APK_NAME = Pattern.compile("foxhole-(\\d+\\.\\d+\\.\\d+)\\.apk");
+    private static final Pattern APK_NAME = Pattern.compile("(?:foxray-(?:android-)?|phone-and-TV-android-foxhole-|foxhole-)(\\d+\\.\\d+\\.\\d+)\\.apk");
 
     private static File updateDirectory(Context context) {
         return new File(context.getFilesDir(), "updates");
@@ -52,7 +52,7 @@ final class AppUpdater {
     static ReleaseInfo releaseForVersion(String version) {
         if (version == null || !version.matches("\\d+\\.\\d+\\.\\d+")) return null;
         String apkUrl = RELEASES_URL + "/download/v" + version
-            + "/phone-and-TV-android-foxhole-" + version + ".apk";
+            + "/foxray-android-" + version + ".apk";
         return new ReleaseInfo(version, apkUrl);
     }
 
@@ -180,8 +180,8 @@ final class AppUpdater {
         if (!dir.exists() && !dir.mkdirs()) {
             throw new Exception("Could not create updates directory");
         }
-        File part = new File(dir, "foxhole-" + release.version + ".part.apk");
-        File target = new File(dir, "foxhole-" + release.version + ".apk");
+        File part = new File(dir, "foxray-" + release.version + ".part.apk");
+        File target = new File(dir, "foxray-" + release.version + ".apk");
         if (target.isFile()) {
             try {
                 verifyApk(context, target, release.version);
@@ -242,7 +242,7 @@ final class AppUpdater {
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(15000);
                 conn.setReadTimeout(30000);
-                conn.setRequestProperty("User-Agent", "Foxhole-Android/" + installedVersion(context));
+                conn.setRequestProperty("User-Agent", "Foxray-Android/" + installedVersion(context));
                 int code = conn.getResponseCode();
                 if (code >= 300 && code < 400) {
                     String loc = conn.getHeaderField("Location");

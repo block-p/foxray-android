@@ -224,7 +224,10 @@ async fn open(
         .map_err(io::Error::other)?;
     let response = response.await.map_err(io::Error::other)?;
     if !response.status().is_success() {
-        upstream.traffic.udp_rejections.fetch_add(1, Ordering::Relaxed);
+        upstream
+            .traffic
+            .udp_rejections
+            .fetch_add(1, Ordering::Relaxed);
         return Err(io::Error::other(format!(
             "VPN rejected UDP: {}",
             response.status()
@@ -243,7 +246,10 @@ async fn vpn_flow(
     let (_driver, mut send, mut recv) = match timeout(TIMEOUT, open(upstream, host, port)).await {
         Ok(result) => result?,
         Err(error) => {
-            upstream.traffic.udp_timeouts.fetch_add(1, Ordering::Relaxed);
+            upstream
+                .traffic
+                .udp_timeouts
+                .fetch_add(1, Ordering::Relaxed);
             return Err(error.into());
         }
     };

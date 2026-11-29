@@ -121,27 +121,29 @@ pub fn rank_endpoints(
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
-    let mut results = runtime.block_on(crate::operation::until_cancelled(async {
-        let mut probes = tokio::task::JoinSet::new();
-        for (index, (host, port, pinned)) in endpoints.into_iter().enumerate() {
-            let tls = tls.clone();
-            probes.spawn(async move {
-                probe_endpoint(host, port, pinned, tls)
-                    .await
-                    .map(|elapsed| (index, elapsed))
-            });
-        }
-        let mut results = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(result) = probes.join_next().await {
-                if let Ok(Some(result)) = result {
-                    results.push(result);
-                }
+    let mut results = runtime
+        .block_on(crate::operation::until_cancelled(async {
+            let mut probes = tokio::task::JoinSet::new();
+            for (index, (host, port, pinned)) in endpoints.into_iter().enumerate() {
+                let tls = tls.clone();
+                probes.spawn(async move {
+                    probe_endpoint(host, port, pinned, tls)
+                        .await
+                        .map(|elapsed| (index, elapsed))
+                });
             }
-        })
-        .await;
-        results
-    })).unwrap_or_default();
+            let mut results = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(result) = probes.join_next().await {
+                    if let Ok(Some(result)) = result {
+                        results.push(result);
+                    }
+                }
+            })
+            .await;
+            results
+        }))
+        .unwrap_or_default();
     runtime.shutdown_background();
     results.sort_by_key(|(index, elapsed)| (*elapsed, *index));
     results

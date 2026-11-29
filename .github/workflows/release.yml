@@ -54,13 +54,15 @@ jobs:
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           export FOXHOLE_KEYSTORE="$RUNNER_TEMP/release.jks"
           gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk "foxray-android-$v.apk"
           cp app/build/outputs/apk/release/app-release.apk "phone-and-TV-android-foxhole-$v.apk"
+          sha256sum "foxray-android-$v.apk" > "foxray-android-$v.apk.sha256"
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" "phone-and-TV-android-foxhole-$v.apk" \
-            --title "Foxhole $v" \
+          gh release create "$GITHUB_REF_NAME" "foxray-android-$v.apk" "foxray-android-$v.apk.sha256" "phone-and-TV-android-foxhole-$v.apk" \
+            --title "Foxray Android $v" \
             --generate-notes
