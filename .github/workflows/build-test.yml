@@ -1,6 +1,8 @@
 name: Build Android APK
 
 on:
+  push:
+    branches: ["codex/android-recovery-quick-settings"]
   workflow_dispatch:
 
 jobs:
