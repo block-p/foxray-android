@@ -44,8 +44,8 @@ jobs:
           FOXHOLE_KEY_PASSWORD: ${{ secrets.FOXHOLE_KEY_PASSWORD }}
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          export FOXHOLE_VERSION="0.1.10"
-          export FOXHOLE_VERSION_CODE=110
+          export FOXHOLE_VERSION="0.1.17"
+          export FOXHOLE_VERSION_CODE=117
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$FOXHOLE_KEYSTORE_PASSWORD" ] || [ -z "$FOXHOLE_KEY_ALIAS" ]; then
             echo 'Release signing secrets are missing.' >&2
             exit 1
@@ -58,6 +58,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: foxhole-android-test-0.1.10
+          name: foxray-android-login-fix-0.1.17
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

@@ -47,7 +47,8 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-            <data android:scheme="mozilla-vpn" android:host="login" android:pathPrefix="/" />
+            <!-- OAuth callback routes may use different hosts/paths across Mozilla flows. -->
+            <data android:scheme="mozilla-vpn" />
             </intent-filter>
         </activity>
         <activity android:name=".TvPairScanActivity" android:exported="false" />

@@ -153,13 +153,13 @@ public final class SignInActivity extends Activity {
                 .appendQueryParameter("utm_medium", "vpn-client")
                 .appendQueryParameter("utm_source", "android-customtab-flow");
             Uri authUri = builder.build();
-            try {
-                new CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(this, authUri);
-            } catch (Exception customTabError) {
-                Intent browser = new Intent(Intent.ACTION_VIEW, authUri);
-                if (browser.resolveActivity(getPackageManager()) == null) throw customTabError;
-                startActivity(browser);
+            // Use the full system browser for account sign-in, then return through
+            // the registered Mozilla callback deep link.
+            Intent browser = new Intent(Intent.ACTION_VIEW, authUri);
+            if (browser.resolveActivity(getPackageManager()) == null) {
+                throw new IllegalStateException("No browser can open Mozilla sign-in.");
             }
+            startActivity(browser);
             message.setText("Sign in with Mozilla in the browser. Foxray will return here when you finish.");
         } catch (Exception error) {
             AccountVault.clearPendingLogin(this);
@@ -246,14 +246,19 @@ public final class SignInActivity extends Activity {
     }
 
     private void handleCallback(Uri callback) {
-        if (!CALLBACK_SCHEME.equals(callback.getScheme())
-                || !"login".equals(callback.getHost())
-                || !"/success".equals(callback.getPath())) return;
+        if (!CALLBACK_SCHEME.equals(callback.getScheme())) return;
         String code = callback.getQueryParameter("code");
         JSONObject pending = AccountVault.loadPendingLogin(getApplicationContext());
-        if (code == null || !code.matches("[A-Za-z0-9._~-]{8,4096}") || pending == null
-                || pending.optLong("expiresAt", 0) < System.currentTimeMillis()) {
+        if (code == null && callback.getQueryParameter("error") != null) {
             AccountVault.clearPendingLogin(this);
+            message.setText("Mozilla sign-in was cancelled or rejected. Tap sign in to try again.");
+            return;
+        }
+        if (code == null || !code.matches("[A-Za-z0-9._~-]{8,4096}")
+                || pending == null || pending.optLong("expiresAt", 0) < System.currentTimeMillis()) {
+            if (pending != null && pending.optLong("expiresAt", 0) < System.currentTimeMillis()) {
+                AccountVault.clearPendingLogin(this);
+            }
             message.setText("Mozilla sign-in expired or returned an invalid response. Please try again.");
             return;
         }
