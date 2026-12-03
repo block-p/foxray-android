@@ -89,6 +89,20 @@ final class AccountVault {
         JSONObject pending = new JSONObject();
         pending.put("verifier", verifier);
         pending.put("expiresAt", expiresAt);
+        savePendingLoginObject(context, pending);
+    }
+
+    static synchronized void savePendingTvHandoff(Context context, String callbackUrl,
+            String pairSecret, long expiresAt) throws Exception {
+        JSONObject pending = new JSONObject();
+        pending.put("mode", "tv_handoff");
+        pending.put("callbackUrl", callbackUrl);
+        pending.put("pairSecret", pairSecret);
+        pending.put("expiresAt", expiresAt);
+        savePendingLoginObject(context, pending);
+    }
+
+    private static void savePendingLoginObject(Context context, JSONObject pending) throws Exception {
         byte[] plain = pending.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());

@@ -1081,6 +1081,8 @@ public final class MainActivity extends Activity {
                 .setTitle("Mozilla account")
                 .setMessage(email)
                 .setNegativeButton("Cancel", null)
+                .setNeutralButton("Sign in on a TV", (dialog, which) ->
+                    startActivity(new Intent(MainActivity.this, TvPairScanActivity.class)))
                 .setPositiveButton("Sign out", (dialog, which) -> {
                     AccountVault.clear(this);
                     updateAccount();
