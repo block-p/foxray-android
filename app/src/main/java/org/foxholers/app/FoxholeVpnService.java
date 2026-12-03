@@ -184,8 +184,8 @@ public final class FoxholeVpnService extends VpnService {
                 stopConnection("Android did not allow the VPN connection.");
                 return;
             }
-            String sessionToken = account.optString("sessionToken", "");
-            if (!sessionToken.matches("(?i)[0-9a-f]{64}")) {
+            String sessionToken = account.optString("authToken", account.optString("sessionToken", ""));
+            if (sessionToken.length() < 32 || sessionToken.length() > 8192) {
                 stopConnection("Sign in to your Mozilla account again.");
                 return;
             }

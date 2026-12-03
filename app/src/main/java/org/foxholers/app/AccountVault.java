@@ -53,8 +53,8 @@ final class AccountVault {
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(128, iv));
             plain = cipher.doFinal(encrypted);
             JSONObject account = new JSONObject(new String(plain, java.nio.charset.StandardCharsets.UTF_8));
-            if (!account.optBoolean("verified")
-                    || !account.optString("sessionToken", "").matches("(?i)[0-9a-f]{64}")) {
+            String token = account.optString("authToken", account.optString("sessionToken", ""));
+            if (!account.optBoolean("verified") || !validAuthToken(token)) {
                 clear(context);
                 return null;
             }
@@ -65,6 +65,15 @@ final class AccountVault {
             if (packed != null) Arrays.fill(packed, (byte) 0);
             if (plain != null) Arrays.fill(plain, (byte) 0);
         }
+    }
+
+    private static boolean validAuthToken(String token) {
+        if (token.length() < 32 || token.length() > 8192) return false;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (!(Character.isLetterOrDigit(c) || "._~+/-=:".indexOf(c) >= 0)) return false;
+        }
+        return true;
     }
 
     static synchronized void clear(Context context) {

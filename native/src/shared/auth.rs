@@ -41,8 +41,17 @@ const SCOPE: &str = "profile https://identity.mozilla.com/apps/vpn";
 pub fn request_vpn_token(account: &FirefoxAccount) -> Result<crate::guardian::Pass, String> {
     #[cfg(target_os = "android")]
     {
-        let access_token = Zeroizing::new(exchange_fxa_access_token(account.auth_token.as_str())?);
-        crate::guardian::fetch_pass(access_token.as_str())
+        // New Android sign-ins use Mozilla VPN's browser + PKCE exchange and
+        // store its bearer token. Keep accepting the previous encrypted FxA
+        // session-token format so existing installations continue to work.
+        if let Some(bearer) = account.auth_token.strip_prefix("vpnBearer:") {
+            crate::guardian::fetch_pass(bearer)
+        } else if valid_fxa_session_token(account.auth_token.as_str()) {
+            let access_token = Zeroizing::new(exchange_fxa_access_token(account.auth_token.as_str())?);
+            crate::guardian::fetch_pass(access_token.as_str())
+        } else {
+            Err("Mozilla sign-in needs to be completed again.".into())
+        }
     }
     #[cfg(target_os = "ios")]
     {
@@ -112,6 +121,16 @@ pub fn request_vpn_token(account: &FirefoxAccount) -> Result<crate::guardian::Pa
 #[cfg(target_os = "android")]
 pub fn valid_fxa_session_token(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(target_os = "android")]
+pub fn valid_android_auth_token(token: &str) -> bool {
+    token.strip_prefix("vpnBearer:").is_some_and(|bearer| {
+        (32..=8192).contains(&bearer.len())
+            && bearer.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || b"._~+/-=".contains(&b)
+            })
+    }) || valid_fxa_session_token(token)
 }
 
 #[cfg(target_os = "android")]

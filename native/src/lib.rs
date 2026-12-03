@@ -338,7 +338,7 @@ pub extern "system" fn Java_org_foxholers_app_NativeCore_verifyFxASession<'local
 }
 
 fn connect(token: String, country: String, routing_rules: String, tun_fd: i32) -> String {
-    if tun_fd < 0 || !auth::valid_fxa_session_token(&token) {
+    if tun_fd < 0 || !auth::valid_android_auth_token(&token) {
         return "ERR:Mozilla sign-in needs to be completed again.".into();
     }
     if STARTING.swap(true, Ordering::AcqRel) {
