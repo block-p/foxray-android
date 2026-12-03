@@ -52,7 +52,7 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           export FOXHOLE_KEYSTORE="$RUNNER_TEMP/release.jks"
-          gradle assembleRelease --no-daemon
+          gradle assembleRelease --no-daemon --stacktrace
 
 
       - name: Upload APK
