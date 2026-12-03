@@ -20,7 +20,7 @@ public final class TvPairScanActivity extends Activity {
         scanner.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
         scanner.setPrompt("Scan the QR code shown by Foxray on your TV");
         scanner.setBeepEnabled(false);
-        scanner.setOrientationLocked(false);
+        scanner.setOrientationLocked(true);
         scanner.initiateScan();
     }
 

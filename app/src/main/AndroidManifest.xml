@@ -50,8 +50,7 @@
             <data android:scheme="mozilla-vpn" android:host="login" android:pathPrefix="/" />
             </intent-filter>
         </activity>
-        <activity android:name=".TvPairScanActivity" android:exported="false"
-            android:screenOrientation="sensorPortrait" />
+        <activity android:name=".TvPairScanActivity" android:exported="false" />
         <service android:name=".FoxholeVpnService" android:permission="android.permission.BIND_VPN_SERVICE"
             android:exported="true" android:foregroundServiceType="systemExempted">
             <intent-filter>
