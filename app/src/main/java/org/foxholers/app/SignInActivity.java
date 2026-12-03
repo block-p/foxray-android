@@ -102,11 +102,10 @@ public final class SignInActivity extends Activity {
             AccountVault.savePendingLogin(getApplicationContext(), verifier,
                 System.currentTimeMillis() + 10 * 60 * 1000L);
 
-            String version = BuildConfig.VERSION_NAME;
             Uri.Builder builder = Uri.parse("https://vpn.mozilla.org/api/v2/vpn/login/android").buildUpon()
                 .appendQueryParameter("code_challenge", challenge)
                 .appendQueryParameter("code_challenge_method", "S256")
-                .appendQueryParameter("user_agent", "MozillaVPN/" + version + " (Android)")
+                .appendQueryParameter("user_agent", "MozillaVPN/Android")
                 .appendQueryParameter("utm_medium", "vpn-client")
                 .appendQueryParameter("utm_source", "android-customtab-flow");
             Uri authUri = builder.build();
