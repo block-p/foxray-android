@@ -2,8 +2,7 @@ package org.foxholers.app;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.content.res.Configuration;
-import android.graphics.Bitmap;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -12,415 +11,368 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
-import android.widget.LinearLayout;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
-import android.widget.Toast;
-import androidx.browser.customtabs.CustomTabsIntent;
-import com.google.zxing.BarcodeFormat;
-import com.google.zxing.EncodeHintType;
-import com.google.zxing.MultiFormatWriter;
-import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.Socket;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.util.Arrays;
-import java.util.EnumMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
-/** Mozilla's supported browser-based PKCE login, matching Mozilla VPN for Android. */
 public final class SignInActivity extends Activity {
-    private static final String API = "https://vpn.mozilla.org/api/v2/vpn/login/verify";
-    private static final String CALLBACK_SCHEME = "mozilla-vpn";
+    /** Allows starting a fresh Mozilla login even when a bucket account is already stored. */
+    static final String EXTRA_FORCE_LOGIN = "force_login";
+    private static final String CHANNEL_SCRIPT =
+        "(function(){if(location.hostname!=='accounts.firefox.com'||window.foxholeChannel)return;" +
+        "window.foxholeChannel=true;" +
+        "const post=m=>window.FoxholeBridge.postMessage(__FOXHOLE_BRIDGE_NONCE__,JSON.stringify(m));" +
+        "const reply=(command,messageId,data)=>window.dispatchEvent(new CustomEvent('WebChannelMessageToContent'," +
+        "{detail:{id:'account_updates',message:{command,messageId,data}}}));" +
+        "window.addEventListener('WebChannelMessageToChrome',e=>{let d;" +
+        "try{d=typeof e.detail==='string'?JSON.parse(e.detail):e.detail}catch{return}" +
+        "if(!d||d.id!=='account_updates'||!d.message)return;" +
+        "const {command,messageId,data}=d.message;" +
+        "if(command==='fxaccounts:fxa_status')reply(command,messageId,{clientId:'5882386c6d801776'," +
+        "capabilities:{engines:[],multiService:true,pairing:false,choose_what_to_sync:false," +
+        "keys_optional:true,can_link_account_uid:true}});" +
+        "else if(command==='fxaccounts:can_link_account')reply(command,messageId,{ok:true});" +
+        "else if(command==='fxaccounts:oauth_flow_is_active')reply(command,messageId,{isActive:true});" +
+        "else if(command==='fxaccounts:login'&&data&&data.sessionToken)post({t:'login',account:" +
+        "{email:data.email,sessionToken:data.sessionToken,uid:data.uid,verified:!!data.verified}});" +
+        "else if(command==='fxaccounts:oauth_login')post({t:'done'});" +
+        "});" +
+        "document.addEventListener('submit',e=>{" +
+        "if(e.isTrusted&&e.target instanceof HTMLFormElement&&" +
+        "e.target.querySelector('input[autocomplete=one-time-code],input[name=code][inputmode]'))" +
+        "post({t:'verifying'});},true);" +
+        "document.addEventListener('paste',e=>{" +
+        "if(e.isTrusted&&e.target instanceof HTMLInputElement&&e.target.autocomplete==='one-time-code')" +
+        "post({t:'verifying'});},true);})();true;";
+
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final String bridgeNonce = newBridgeNonce();
     private TextView message;
-    private ImageView qrImage;
-    private boolean exchanging;
-    private boolean tvMode;
-    private boolean tvPairMode;
-    private TvPairingServer pairingServer;
-    private String tvVerifier;
+    private WebView web;
+    private FrameLayout verificationOverlay;
+    private String sessionToken;
+    private String email;
+    private String uid;
+    private long verifyUntil;
+    private boolean checking;
+    private boolean confirmed;
+    private boolean finished;
+    private final Runnable checkSessionAgain = this::checkSession;
+    private final Runnable showVerificationPage = () -> {
+        if (finished || isFinishing()) return;
+        hideVerificationOverlay();
+        message.setText("Continue verification on the Mozilla page if prompted.");
+    };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().setStatusBarColor(0xff101311);
-        getWindow().setNavigationBarColor(0xff101311);
-        tvMode = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)
-            == Configuration.UI_MODE_TYPE_TELEVISION;
-        buildScreen();
-
-        Intent intent = getIntent();
-        if (intent != null && intent.getData() != null) {
-            handleCallback(intent.getData());
-        } else if (AccountVault.load(getApplicationContext()) != null) {
+        Intent launchIntent = getIntent();
+        boolean forceLogin = launchIntent != null && launchIntent.getBooleanExtra(EXTRA_FORCE_LOGIN, false);
+        if (!forceLogin && AccountVault.load(getApplicationContext()) != null) {
             setResult(RESULT_OK);
             finish();
-        } else {
-            if (tvMode) beginTvPairing();
-        }
-    }
-
-    private void buildScreen() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER_VERTICAL);
-        root.setBackgroundColor(0xff101311);
-        root.setPadding(dp(24), dp(20), dp(24), dp(20));
-
-        TextView title = text("Mozilla account", 22);
-        title.setTypeface(null, Typeface.BOLD);
-        root.addView(title, size(-1, -2));
-        message = text(tvMode
-            ? "Scan this code in Foxray on your phone. Both devices must use the same Wi-Fi."
-            : "Sign in securely with Mozilla in your browser, or scan a TV sign-in code.", 14);
-        message.setTextColor(0xffaeb8b0);
-        LinearLayout.LayoutParams messageParams = size(-1, -2);
-        messageParams.topMargin = dp(12);
-        root.addView(message, messageParams);
-
-        if (tvMode) {
-            qrImage = new ImageView(this);
-            qrImage.setAdjustViewBounds(true);
-            qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            qrImage.setBackground(shape(Color.WHITE, 0xff2a332d, 12));
-            LinearLayout.LayoutParams qrParams = size(270, 270);
-            qrParams.gravity = Gravity.CENTER_HORIZONTAL;
-            qrParams.topMargin = dp(18);
-            root.addView(qrImage, qrParams);
-        }
-
-        TextView open = text(tvMode ? "Sign in on this TV" : "Sign in on this device", 15);
-        open.setGravity(Gravity.CENTER);
-        open.setTypeface(null, Typeface.BOLD);
-        open.setTextColor(0xff101311);
-        open.setBackground(shape(0xffa8ed68, 0xffa8ed68, 14));
-        LinearLayout.LayoutParams openParams = size(-1, 52);
-        openParams.topMargin = dp(22);
-        root.addView(open, openParams);
-        open.setOnClickListener(v -> beginLogin());
-
-        if (!tvMode) {
-            TextView scan = text("Scan a Foxray TV QR code", 15);
-            scan.setGravity(Gravity.CENTER);
-            scan.setTypeface(null, Typeface.BOLD);
-            scan.setTextColor(0xffa8ed68);
-            scan.setBackground(shape(0xff202722, 0xff2a332d, 14));
-            LinearLayout.LayoutParams scanParams = size(-1, 52);
-            scanParams.topMargin = dp(10);
-            root.addView(scan, scanParams);
-            scan.setOnClickListener(v -> startActivity(new Intent(this, TvPairScanActivity.class)));
-        }
-
-        TextView close = text("Cancel", 14);
-        close.setGravity(Gravity.CENTER);
-        close.setTextColor(0xffaeb8b0);
-        LinearLayout.LayoutParams closeParams = size(-1, 48);
-        closeParams.topMargin = dp(4);
-        root.addView(close, closeParams);
-        close.setOnClickListener(v -> { AccountVault.clearPendingLogin(this); finish(); });
-        SafeContent.set(this, root);
-    }
-
-    private void beginLogin() {
-        if (isFinishing() || exchanging) return;
-        try {
-            tvPairMode = false;
-            closePairingServer();
-            byte[] random = new byte[32];
-            new SecureRandom().nextBytes(random);
-            String verifier = android.util.Base64.encodeToString(random,
-                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
-            Arrays.fill(random, (byte) 0);
-            String challenge = android.util.Base64.encodeToString(
-                MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)),
-                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
-            AccountVault.savePendingLogin(getApplicationContext(), verifier,
-                System.currentTimeMillis() + 10 * 60 * 1000L);
-
-            Uri.Builder builder = Uri.parse("https://vpn.mozilla.org/api/v2/vpn/login/android").buildUpon()
-                .appendQueryParameter("code_challenge", challenge)
-                .appendQueryParameter("code_challenge_method", "S256")
-                .appendQueryParameter("user_agent", "MozillaVPN/Android")
-                .appendQueryParameter("utm_medium", "vpn-client")
-                .appendQueryParameter("utm_source", "android-customtab-flow");
-            Uri authUri = builder.build();
-            try {
-                new CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(this, authUri);
-            } catch (Exception customTabError) {
-                Intent browser = new Intent(Intent.ACTION_VIEW, authUri);
-                if (browser.resolveActivity(getPackageManager()) == null) throw customTabError;
-                startActivity(browser);
-            }
-            message.setText("Sign in with Mozilla in the browser. Foxray will return here when you finish.");
-        } catch (Exception error) {
-            AccountVault.clearPendingLogin(this);
-            message.setText("Could not open the secure Mozilla sign-in. Check that a browser is installed.");
-        }
-    }
-
-    private void beginTvPairing() {
-        if (!tvMode || isFinishing() || exchanging) return;
-        closePairingServer();
-        try {
-            tvPairMode = true;
-            byte[] random = new byte[32];
-            new SecureRandom().nextBytes(random);
-            tvVerifier = android.util.Base64.encodeToString(random,
-                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
-            Arrays.fill(random, (byte) 0);
-            String challenge = android.util.Base64.encodeToString(
-                MessageDigest.getInstance("SHA-256").digest(tvVerifier.getBytes(StandardCharsets.US_ASCII)),
-                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
-            long expiresAt = System.currentTimeMillis() + 5 * 60 * 1000L;
-            AccountVault.savePendingLogin(getApplicationContext(), tvVerifier, expiresAt);
-
-            Uri authUri = Uri.parse("https://vpn.mozilla.org/api/v2/vpn/login/android").buildUpon()
-                .appendQueryParameter("code_challenge", challenge)
-                .appendQueryParameter("code_challenge_method", "S256")
-                .appendQueryParameter("user_agent", "MozillaVPN/AndroidTV")
-                .appendQueryParameter("utm_medium", "vpn-client")
-                .appendQueryParameter("utm_source", "android-tv-qr-flow")
-                .build();
-
-            pairingServer = TvPairingServer.start(this, new TvPairingServer.Listener() {
-                @Override public void onCode(String code) {
-                    main.post(() -> {
-                        if (isFinishing() || tvVerifier == null) return;
-                        exchanging = true;
-                        message.setText("Finishing Mozilla sign-in from your phone…");
-                        worker.execute(() -> exchangeCode(code, tvVerifier));
-                    });
-                }
-                @Override public void onError(String error) {
-                    main.post(() -> {
-                        if (!isFinishing()) message.setText(error);
-                    });
-                }
-            });
-            String qrText = pairingServer.qrPayload(authUri.toString());
-            EnumMap<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
-            hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
-            hints.put(EncodeHintType.MARGIN, 2);
-            com.google.zxing.common.BitMatrix matrix = new MultiFormatWriter()
-                .encode(qrText, BarcodeFormat.QR_CODE, 600, 600, hints);
-            int[] pixels = new int[matrix.getWidth() * matrix.getHeight()];
-            for (int y = 0; y < matrix.getHeight(); y++) {
-                for (int x = 0; x < matrix.getWidth(); x++) {
-                    pixels[y * matrix.getWidth() + x] = matrix.get(x, y) ? Color.BLACK : Color.WHITE;
-                }
-            }
-            Bitmap bitmap = Bitmap.createBitmap(matrix.getWidth(), matrix.getHeight(), Bitmap.Config.RGB_565);
-            bitmap.setPixels(pixels, 0, matrix.getWidth(), 0, 0, matrix.getWidth(), matrix.getHeight());
-            qrImage.setImageBitmap(bitmap);
-            qrImage.setOnClickListener(v -> beginTvPairing());
-            message.setText("Open Foxray on your phone, scan this QR, and finish Google sign-in in its browser. The QR expires in 5 minutes.");
-        } catch (Exception error) {
-            closePairingServer();
-            message.setText(error instanceof IllegalStateException ? error.getMessage()
-                : "Could not create TV sign-in. Connect the TV and phone to the same Wi-Fi and try again.");
-        }
-    }
-
-    private void closePairingServer() {
-        if (pairingServer != null) {
-            pairingServer.close();
-            pairingServer = null;
-        }
-        tvVerifier = null;
-    }
-
-    @Override protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        setIntent(intent);
-        Uri data = intent == null ? null : intent.getData();
-        if (data != null) handleCallback(data);
-    }
-
-    private void handleCallback(Uri callback) {
-        if (!CALLBACK_SCHEME.equals(callback.getScheme())
-                || !"login".equals(callback.getHost())
-                || !"/success".equals(callback.getPath())) return;
-        String code = callback.getQueryParameter("code");
-        JSONObject pending = AccountVault.loadPendingLogin(getApplicationContext());
-        if (code == null || !code.matches("[A-Za-z0-9._~-]{8,4096}") || pending == null
-                || pending.optLong("expiresAt", 0) < System.currentTimeMillis()) {
-            AccountVault.clearPendingLogin(this);
-            message.setText("Mozilla sign-in expired or returned an invalid response. Please try again.");
             return;
         }
-        if (exchanging) return;
-        exchanging = true;
-        if ("tv_handoff".equals(pending.optString("mode"))) {
-            message.setText("Sending the one-time sign-in code to your TV…");
-            worker.execute(() -> forwardCodeToTv(code, pending));
-        } else {
-            message.setText("Finishing Mozilla sign-in…");
-            String verifier = pending.optString("verifier", "");
-            worker.execute(() -> exchangeCode(code, verifier));
+        Ui.theme(this);
+
+        LinearLayout root = Ui.column(this);
+        root.setBackgroundColor(Ui.BG);
+
+        LinearLayout header = Ui.row(this);
+        header.setPadding(dp(20), dp(8), dp(20), dp(8));
+        header.setBackgroundColor(Ui.BG);
+        LinearLayout titles = Ui.column(this);
+        TextView title = Ui.text(this, "Mozilla account", 20, Ui.sansBold(this), Ui.TEXT);
+        title.setLetterSpacing(-0.01f);
+        titles.addView(title);
+        TextView subtitle = Ui.text(this, "Sign in with your own Mozilla account", 12, Ui.sans(this), Ui.TEXT_3);
+        titles.addView(subtitle);
+        header.addView(titles, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageView close = new ImageView(this);
+        close.setImageResource(R.drawable.ic_close);
+        close.setColorFilter(Ui.TEXT_2);
+        close.setPadding(dp(14), dp(14), dp(14), dp(14));
+        close.setBackground(Ui.focusBackground(this, Ui.SURFACE, Ui.BORDER, Ui.SURFACE_2, Ui.ACCENT, 8));
+        close.setFocusable(true);
+        close.setClickable(true);
+        close.setContentDescription("Close sign in");
+        close.setTooltipText("Close");
+        close.setOnClickListener(v -> finish());
+        header.addView(close, size(48, 48));
+        root.addView(header);
+
+        message = Ui.text(this, "Loading Mozilla sign-in…", 13, Ui.sans(this), Ui.TEXT_2);
+        message.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(-1, -2);
+        messageParams.setMargins(dp(20), dp(2), dp(20), dp(10));
+        root.addView(message, messageParams);
+
+        web = new WebView(this);
+        web.setBackgroundColor(Color.WHITE);
+        WebSettings settings = web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setSupportMultipleWindows(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setUserAgentString(browserUserAgent());
+        web.addJavascriptInterface(new MozillaBridge(), "FoxholeBridge");
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                WebView temp = new WebView(view.getContext());
+                temp.setWebViewClient(new WebViewClient() {
+                    @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        Uri u = req.getUrl();
+                        if ("https".equals(u.getScheme())) view.loadUrl(u.toString());
+                        return true;
+                    }
+                });
+                transport.setWebView(temp);
+                resultMsg.sendToTarget();
+                return true;
+            }
+        });
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if ("https".equals(uri.getScheme()) && uri.getUserInfo() == null) return false;
+                return true;
+            }
+            @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (accountsOrigin(Uri.parse(url))) view.evaluateJavascript(channelScript(), null);
+            }
+            @Override public void onPageFinished(WebView view, String url) {
+                if (accountsOrigin(Uri.parse(url))) view.evaluateJavascript(channelScript(), null);
+            }
+        });
+        LinearLayout browserFrame = new LinearLayout(this);
+        browserFrame.setOrientation(LinearLayout.VERTICAL);
+        browserFrame.setPadding(dp(1), dp(1), dp(1), dp(1));
+        browserFrame.setBackground(Ui.shape(this, Ui.SURFACE, Ui.BORDER, 8));
+        FrameLayout browser = new FrameLayout(this);
+        browser.setBackground(Ui.shape(this, Ui.SURFACE, Color.TRANSPARENT, 7));
+        browser.setClipToOutline(true);
+        browser.addView(web, new FrameLayout.LayoutParams(-1, -1));
+        verificationOverlay = new FrameLayout(this);
+        verificationOverlay.setBackgroundColor(Ui.BG);
+        verificationOverlay.setClickable(true);
+        ProgressBar progress = new ProgressBar(this);
+        progress.setIndeterminateTintList(ColorStateList.valueOf(Ui.ACCENT));
+        verificationOverlay.addView(progress,
+            new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER));
+        verificationOverlay.setVisibility(View.GONE);
+        browser.addView(verificationOverlay, new FrameLayout.LayoutParams(-1, -1));
+        browserFrame.addView(browser, new LinearLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams browserParams = new LinearLayout.LayoutParams(-1, 0, 1);
+        browserParams.setMargins(dp(20), 0, dp(20), dp(16));
+        root.addView(browserFrame, browserParams);
+        SafeContent.set(this, root);
+
+        web.clearCache(true);
+        CookieManager cookies = CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        cookies.setAcceptThirdPartyCookies(web, true);
+        cookies.removeAllCookies(removed -> {
+            if (!isFinishing()) web.loadUrl(signInUrl());
+        });
+        cookies.flush();
+    }
+
+    private void handleMessage(String raw) {
+        if (finished || isFinishing()) return;
+        try {
+            JSONObject event = new JSONObject(raw);
+            String type = event.optString("t");
+            if ("verifying".equals(type)) {
+                showVerificationOverlay("Checking your verification code…");
+                checkSession();
+                return;
+            }
+            if ("done".equals(type)) {
+                confirmed = true;
+                showVerificationOverlay("Finishing Mozilla sign-in…");
+                if (sessionToken != null) saveAccount();
+                return;
+            }
+            if (!"login".equals(type)) return;
+            JSONObject account = event.optJSONObject("account");
+            if (account == null) return;
+            String nextToken = account.optString("sessionToken", "");
+            String nextEmail = account.optString("email", "");
+            String nextUid = account.optString("uid", "");
+            if (!nextToken.matches("(?i)[0-9a-f]{64}") || !nextEmail.contains("@")
+                    || nextEmail.length() > 320 || nextUid.isEmpty() || nextUid.length() > 256
+                    || hasControls(nextEmail) || hasControls(nextUid)) return;
+            sessionToken = nextToken.toLowerCase(java.util.Locale.ROOT);
+            email = nextEmail;
+            uid = nextUid;
+            if (account.optBoolean("verified") || confirmed) {
+                saveAccount();
+            } else {
+                if (verificationOverlay.getVisibility() != View.VISIBLE) {
+                    message.setText("Confirm your Mozilla account. Foxray is checking its status…");
+                }
+                verifyUntil = System.currentTimeMillis() + 120_000;
+                checkSession();
+            }
+        } catch (Exception ignored) {
+            hideVerificationOverlay();
+            message.setText("Mozilla sign-in returned an invalid response. Try again.");
         }
     }
 
-    private void forwardCodeToTv(String code, JSONObject pending) {
-        Socket socket = null;
-        try {
-            Uri callback = Uri.parse(pending.optString("callbackUrl", ""));
-            String pairSecret = pending.optString("pairSecret", "");
-            if (!"http".equals(callback.getScheme()) || !"/complete".equals(callback.getPath())
-                    || callback.getHost() == null || callback.getPort() < 1024
-                    || !pairSecret.matches("[A-Za-z0-9_-]{40,50}")
-                    || pending.optLong("expiresAt", 0) < System.currentTimeMillis()) {
-                throw new IllegalStateException("The TV pairing session expired. Scan a new QR code.");
-            }
-            JSONObject payload = new JSONObject();
-            payload.put("code", code);
-            payload.put("pairSecret", pairSecret);
-            byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
-            socket = new Socket();
-            socket.connect(new java.net.InetSocketAddress(callback.getHost(), callback.getPort()), 5000);
-            socket.setSoTimeout(7000);
-            OutputStream output = socket.getOutputStream();
-            output.write(("POST /complete HTTP/1.1\r\nHost: " + callback.getHost()
-                + "\r\nContent-Type: application/json\r\nContent-Length: " + body.length
-                + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-            output.write(body);
-            output.flush();
-            Arrays.fill(body, (byte) 0);
-            byte[] response = new byte[2048];
-            int count = socket.getInputStream().read(response);
-            String firstLine = count <= 0 ? "" : new String(response, 0, count, StandardCharsets.US_ASCII);
-            Arrays.fill(response, (byte) 0);
-            if (!firstLine.startsWith("HTTP/1.1 200 ")) {
-                throw new IllegalStateException("The TV did not accept the sign-in code. Create a new QR code.");
-            }
-            AccountVault.clearPendingLogin(getApplicationContext());
-            main.post(() -> {
-                Toast.makeText(this, "Sign-in code sent. Finish setup on your TV.", Toast.LENGTH_LONG).show();
-                setResult(RESULT_CANCELED);
-                finish();
+    private void showVerificationOverlay(String status) {
+        if (finished || isFinishing()) return;
+        message.setText(status);
+        web.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        verificationOverlay.setVisibility(View.VISIBLE);
+        main.removeCallbacks(showVerificationPage);
+        main.postDelayed(showVerificationPage, 6_000);
+    }
+
+    private void hideVerificationOverlay() {
+        main.removeCallbacks(showVerificationPage);
+        verificationOverlay.setVisibility(View.GONE);
+        web.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    }
+
+    private final class MozillaBridge {
+        @JavascriptInterface public void postMessage(String nonce, String data) {
+            if (nonce == null || !MessageDigest.isEqual(
+                    nonce.getBytes(StandardCharsets.US_ASCII),
+                    bridgeNonce.getBytes(StandardCharsets.US_ASCII))) return;
+            runOnUiThread(() -> {
+                Uri current = web == null ? null : Uri.parse(web.getUrl());
+                if (accountsOrigin(current)) handleMessage(data);
             });
-        } catch (Exception error) {
-            AccountVault.clearPendingLogin(getApplicationContext());
-            String reason = error instanceof IllegalStateException ? error.getMessage()
-                : "Could not reach the TV. Put both devices on the same Wi-Fi and scan a fresh QR.";
-            main.post(() -> {
-                exchanging = false;
-                if (!isFinishing()) message.setText(reason);
-            });
-        } finally {
-            if (socket != null) try { socket.close(); } catch (Exception ignored) {}
         }
     }
 
-    private void exchangeCode(String code, String verifier) {
-        HttpURLConnection connection = null;
-        try {
-            JSONObject payload = new JSONObject();
-            payload.put("code", code);
-            payload.put("code_verifier", verifier);
-            byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
-            connection = (HttpURLConnection) new URL(API).openConnection();
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(15000);
-            connection.setReadTimeout(20000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/json");
-            connection.setRequestProperty("Accept", "application/json");
-            connection.setFixedLengthStreamingMode(body.length);
-            try (OutputStream output = connection.getOutputStream()) { output.write(body); }
-            Arrays.fill(body, (byte) 0);
-            int status = connection.getResponseCode();
-            InputStream input = status >= 200 && status < 300
-                ? connection.getInputStream() : connection.getErrorStream();
-            String response = readBounded(input, 256 * 1024);
-            if (status < 200 || status >= 300) throw new IllegalStateException("Mozilla sign-in was rejected (HTTP " + status + ").");
-            JSONObject result = new JSONObject(response);
-            JSONObject user = result.optJSONObject("user");
-            String token = result.optString("token", "");
-            String email = user == null ? "" : user.optString("email", "");
-            if (!validToken(token) || !email.contains("@") || email.length() > 320 || hasControls(email)) {
-                throw new IllegalStateException("Mozilla returned an incomplete sign-in response.");
-            }
-            JSONObject account = new JSONObject();
-            account.put("email", email);
-            // Mark this as the VPN API bearer token so native code can
-            // distinguish it from legacy 64-character FxA session tokens.
-            account.put("authToken", "vpnBearer:" + token);
-            account.put("verified", true);
+    private void checkSession() {
+        if (checking || sessionToken == null || finished) return;
+        main.removeCallbacks(checkSessionAgain);
+        checking = true;
+        String token = sessionToken;
+        worker.execute(() -> {
+            String result = NativeCore.verifyFxASession(token);
             main.post(() -> {
-                if (tvPairMode) {
-                    new android.app.AlertDialog.Builder(this)
-                        .setTitle("Confirm Mozilla account")
-                        .setMessage("Continue on this TV as " + email + "?")
-                        .setNegativeButton("Cancel", (dialog, which) -> {
-                            AccountVault.clearPendingLogin(this);
-                            message.setText("Sign-in cancelled. Scan a new QR code to try again.");
-                        })
-                        .setPositiveButton("Continue", (dialog, which) -> saveAuthenticatedAccount(account))
-                        .setCancelable(false)
-                        .show();
+                checking = false;
+                if (finished || isFinishing()) return;
+                if ("VERIFIED".equals(result) || confirmed) {
+                    saveAccount();
+                } else if (System.currentTimeMillis() < verifyUntil) {
+                    main.postDelayed(checkSessionAgain,
+                        verificationOverlay.getVisibility() == View.VISIBLE ? 1_000 : 3_000);
                 } else {
-                    saveAuthenticatedAccount(account);
+                    message.setText("Mozilla has not confirmed this sign-in yet. Finish verification, then try again.");
                 }
             });
-        } catch (Exception error) {
-            AccountVault.clearPendingLogin(getApplicationContext());
-            String reason = error instanceof IllegalStateException ? error.getMessage()
-                : "Could not finish Mozilla sign-in. Check your connection and try again.";
-            main.post(() -> {
-                exchanging = false;
-                if (!isFinishing()) message.setText(reason);
-            });
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
+        });
     }
 
-    private void saveAuthenticatedAccount(JSONObject account) {
+    private void saveAccount() {
+        if (finished || sessionToken == null || email == null || uid == null) return;
+        showVerificationOverlay("Finishing Mozilla sign-in…");
         try {
+            JSONObject account = new JSONObject();
+            account.put("email", email);
+            account.put("uid", uid);
+            account.put("sessionToken", sessionToken);
+            account.put("verified", true);
             AccountVault.save(getApplicationContext(), account);
             AccountVault.clearPendingLogin(getApplicationContext());
+            finished = true;
             setResult(RESULT_OK);
             finish();
         } catch (Exception error) {
+            hideVerificationOverlay();
             message.setText("Foxray could not securely save this account.");
         }
     }
 
-    private static String readBounded(InputStream input, int limit) throws Exception {
-        if (input == null) throw new IllegalStateException("Mozilla returned an empty response.");
-        try (InputStream source = input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[4096];
-            int count;
-            while ((count = source.read(buffer)) != -1) {
-                if (output.size() + count > limit) throw new IllegalStateException("Mozilla returned an oversized response.");
-                output.write(buffer, 0, count);
-            }
-            Arrays.fill(buffer, (byte) 0);
-            return output.toString(StandardCharsets.UTF_8.name());
+    private static String signInUrl() {
+        try {
+            SecureRandom random = new SecureRandom();
+            byte[] bytes = new byte[32];
+            random.nextBytes(bytes);
+            String state = android.util.Base64.encodeToString(bytes,
+                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+            random.nextBytes(bytes);
+            String verifier = android.util.Base64.encodeToString(bytes,
+                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+            String challenge = android.util.Base64.encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)),
+                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+            java.util.Arrays.fill(bytes, (byte) 0);
+            return Uri.parse("https://accounts.firefox.com/").buildUpon()
+                .appendQueryParameter("context", "oauth_webchannel_v1")
+                .appendQueryParameter("service", "vpn")
+                .appendQueryParameter("client_id", "5882386c6d801776")
+                .appendQueryParameter("state", state)
+                .appendQueryParameter("code_challenge", challenge)
+                .appendQueryParameter("code_challenge_method", "S256")
+                .appendQueryParameter("access_type", "offline")
+                .appendQueryParameter("response_type", "code")
+                .appendQueryParameter("action", "email")
+                .appendQueryParameter("entrypoint", "foxhole")
+                .build().toString();
+        } catch (Exception ignored) {
+            return "https://accounts.firefox.com/";
         }
     }
 
-    private static boolean validToken(String token) {
-        if (token.length() < 32 || token.length() > 8192) return false;
-        for (int i = 0; i < token.length(); i++) {
-            char c = token.charAt(i);
-            if (!(Character.isLetterOrDigit(c) || "._~+/-=".indexOf(c) >= 0)) return false;
-        }
-        return true;
+    private String channelScript() {
+        return CHANNEL_SCRIPT.replace("__FOXHOLE_BRIDGE_NONCE__", JSONObject.quote(bridgeNonce));
+    }
+
+    private static String newBridgeNonce() {
+        byte[] value = new byte[32];
+        new SecureRandom().nextBytes(value);
+        String nonce = android.util.Base64.encodeToString(value,
+            android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+        java.util.Arrays.fill(value, (byte) 0);
+        return nonce;
+    }
+
+    private static String browserUserAgent() {
+        long days = java.util.concurrent.TimeUnit.MILLISECONDS.toDays(
+            System.currentTimeMillis() - 1760400000000L);
+        long version = Math.max(144, 144 + days / 28);
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:" + version
+            + ".0) Gecko/20100101 Firefox/" + version + ".0";
+    }
+
+    private static boolean accountsOrigin(Uri uri) {
+        return uri != null && "https".equals(uri.getScheme())
+            && "accounts.firefox.com".equals(uri.getHost());
+    }
+
+    private static boolean under(String host, String domain) {
+        return host.equals(domain) || host.endsWith("." + domain);
     }
 
     private static boolean hasControls(String value) {
-        for (int i = 0; i < value.length(); i++) if (Character.isISOControl(value.charAt(i))) return true;
-        return false;
+        return value.chars().anyMatch(Character::isISOControl);
     }
 
     private TextView text(String value, int size) {
@@ -443,15 +395,31 @@ public final class SignInActivity extends Activity {
         return new LinearLayout.LayoutParams(width < 0 ? width : dp(width), height < 0 ? height : dp(height));
     }
 
-    private int dp(int size) { return Math.round(size * getResources().getDisplayMetrics().density); }
+    private int dp(int size) {
+        return Math.round(size * getResources().getDisplayMetrics().density);
+    }
 
     @Override public void onBackPressed() {
-        AccountVault.clearPendingLogin(this);
+        if (verificationOverlay != null && verificationOverlay.getVisibility() == View.VISIBLE) {
+            hideVerificationOverlay();
+            return;
+        }
+        if (web != null && web.canGoBack()) {
+            web.goBack();
+            return;
+        }
         finish();
     }
 
     @Override protected void onDestroy() {
-        closePairingServer();
+        main.removeCallbacksAndMessages(null);
+        if (web != null) {
+            web.stopLoading();
+            web.removeJavascriptInterface("FoxholeBridge");
+            web.destroy();
+        }
+        CookieManager.getInstance().removeAllCookies(null);
+        CookieManager.getInstance().flush();
         worker.shutdownNow();
         super.onDestroy();
     }

@@ -7,6 +7,7 @@ import android.security.keystore.KeyProperties;
 import org.json.JSONObject;
 import java.nio.ByteBuffer;
 import java.security.KeyStore;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import android.util.Base64;
 import javax.crypto.Cipher;
@@ -17,6 +18,8 @@ import javax.crypto.spec.GCMParameterSpec;
 /** Mozilla account session data are encrypted at rest with an Android Keystore key. */
 final class AccountVault {
     private static final String STORE = "account_vault";
+    private static final String META_STORE = "account_vault_meta";
+    private static final String INSTALL_ID_KEY = "install_id";
     private static final String ALIAS = "foxhole.mozilla.account.v1";
     private static final String KEY = "sealed_account";
     private static final String PENDING_LOGIN = "pending_login";
@@ -74,6 +77,31 @@ final class AccountVault {
             if (!(Character.isLetterOrDigit(c) || "._~+/-=:".indexOf(c) >= 0)) return false;
         }
         return true;
+    }
+
+    static synchronized boolean isBucketAccount(JSONObject account) {
+        return account != null && "bucket".equals(account.optString("source", ""));
+    }
+
+    static synchronized String getOrCreateInstallId(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(META_STORE, Context.MODE_PRIVATE);
+        String existing = prefs.getString(INSTALL_ID_KEY, null);
+        if (existing != null && existing.matches("[A-Za-z0-9._-]{16,128}")) {
+            return existing;
+        }
+        byte[] bytes = new byte[16];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder hex = new StringBuilder(32);
+        for (byte b : bytes) {
+            hex.append(String.format(java.util.Locale.ROOT, "%02x", b));
+        }
+        String generated = "fxr_" + hex;
+        prefs.edit().putString(INSTALL_ID_KEY, generated).commit();
+        return generated;
+    }
+
+    static synchronized void clearAccount(Context context) {
+        context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().remove(KEY).commit();
     }
 
     static synchronized void clear(Context context) {

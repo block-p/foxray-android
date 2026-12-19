@@ -50,7 +50,7 @@ pub fn request_vpn_token(account: &FirefoxAccount) -> Result<crate::guardian::Pa
             let access_token = Zeroizing::new(exchange_fxa_access_token(account.auth_token.as_str())?);
             crate::guardian::fetch_pass(access_token.as_str())
         } else {
-            Err("Mozilla sign-in needs to be completed again.".into())
+            Err("[AUTH_INVALID] Mozilla sign-in needs to be completed again.".into())
         }
     }
     #[cfg(target_os = "ios")]
@@ -183,7 +183,7 @@ fn fxa_request(
     body: Option<&[u8]>,
 ) -> Result<Value, String> {
     if !valid_fxa_session_token(session_token) {
-        return Err("Mozilla sign-in needs to be completed again.".into());
+        return Err("[AUTH_INVALID] Mozilla sign-in needs to be completed again.".into());
     }
     let session = Zeroizing::new(decode_hex(session_token)?);
     let mut material = Zeroizing::new([0u8; 64]);
@@ -217,8 +217,13 @@ fn fxa_request(
                 continue;
             }
         }
+        let tag = match response.status {
+            401 | 403 => "[AUTH_INVALID] ",
+            429 => "[QUOTA_429] ",
+            _ => "",
+        };
         return Err(format!(
-            "Mozilla account server refused the request (HTTP {}).",
+            "{tag}Mozilla account server refused the request (HTTP {}).",
             response.status
         ));
     }

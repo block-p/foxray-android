@@ -30,3 +30,6 @@ zeroize = "1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rustls-native-certs = "0.8"
+
+[patch.crates-io]
+tun2proxy = { path = "vendor/tun2proxy" }

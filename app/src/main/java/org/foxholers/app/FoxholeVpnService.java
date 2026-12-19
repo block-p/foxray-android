@@ -15,9 +15,15 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import org.json.JSONArray;
 import org.json.JSONObject;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -29,6 +35,7 @@ public final class FoxholeVpnService extends VpnService {
     static final String EXTRA_COUNTRY = "country";
     static final String EXTRA_COUNTRY_CODE = "country_code";
     static final String EXTRA_ERROR = "error";
+    static final String EXTRA_ERROR_CODE = "error_code";
     private static final String CHANNEL = "vpn_status";
     private static final int NOTIFICATION_ID = 12;
 
@@ -43,12 +50,23 @@ public final class FoxholeVpnService extends VpnService {
     static volatile String activeCountryCode = "";
     static volatile String activeIp = "";
     static volatile String activePlace = "";
+    private static final java.util.concurrent.atomic.AtomicReference<String> PENDING_POOL_ERROR =
+        new java.util.concurrent.atomic.AtomicReference<>();
+
+    static String takePendingPoolErrorCode() {
+        return PENDING_POOL_ERROR.getAndSet(null);
+    }
+
+    private static void setPendingPoolError(String errorCode) {
+        PENDING_POOL_ERROR.set(errorCode);
+    }
     static volatile String activeNetwork = "";
     static volatile long downloadBytes;
     static volatile long uploadBytes;
     static volatile long downloadRate;
     static volatile long uploadRate;
     static volatile long activeSinceMillis;
+    static volatile Map<Integer, long[]> appTraffic = Collections.emptyMap();
     private long previousDownloadBytes;
     private long previousUploadBytes;
     private long previousTrafficSampleAt;
@@ -82,6 +100,7 @@ public final class FoxholeVpnService extends VpnService {
     @Override public void onCreate() {
         super.onCreate();
         NativeCore.configureRegionCache(this);
+        NativeCore.setUidResolver(this);
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "VPN connection", NotificationManager.IMPORTANCE_LOW));
     }
@@ -105,6 +124,8 @@ public final class FoxholeVpnService extends VpnService {
         String country = requestedCountry == null ? "fastest" : requestedCountry;
         if (!systemStart) preferences.edit().putString("country", country).apply();
         startAsForeground("Connecting to Firefox VPN…");
+        PENDING_POOL_ERROR.set(null);
+        appTraffic = Collections.emptyMap();
         NativeCore.setStartCancelled(false);
         starting = true;
         worker.execute(() -> connect(country));
@@ -116,8 +137,22 @@ public final class FoxholeVpnService extends VpnService {
             if (stopping) return;
             JSONObject account = AccountVault.load(this);
             if (account == null || !account.optBoolean("verified")) {
-                stopConnection("Sign in to your Mozilla account first.");
-                return;
+                if (AccountBucketClient.isConfigured(this)) {
+                    updateNotification("Fetching account…");
+                    AccountBucketClient.Result claimed = AccountBucketClient.claimAccount(this, "service_connect", null);
+                    if (claimed.ok && claimed.account != null) {
+                        account = claimed.account;
+                    } else {
+                        boolean unavailable = AccountBucketClient.isPoolUnavailable(claimed);
+                        stopConnection(claimed.message != null && !claimed.message.isEmpty()
+                            ? claimed.message : "Open Foxray to get an account or sign in.",
+                            unavailable ? claimed.errorCode : null);
+                        return;
+                    }
+                } else {
+                    stopConnection("Sign in to your Mozilla account first.");
+                    return;
+                }
             }
             SharedPreferences routing = getSharedPreferences("vpn_routing", MODE_PRIVATE);
             String routingRules = routing.getString("domain_rules", "");
@@ -184,16 +219,64 @@ public final class FoxholeVpnService extends VpnService {
                 stopConnection("Android did not allow the VPN connection.");
                 return;
             }
-            String sessionToken = account.optString("authToken", account.optString("sessionToken", ""));
-            if (sessionToken.length() < 32 || sessionToken.length() > 8192) {
-                stopConnection("Sign in to your Mozilla account again.");
-                return;
+            String result = null;
+            int maxAttempts = AccountVault.isBucketAccount(account) && AccountBucketClient.isConfigured(this) ? 3 : 1;
+            for (int attempt = 0; attempt < maxAttempts; attempt++) {
+                if (stopping) return;
+                String sessionToken = account.optString("authToken", account.optString("sessionToken", ""));
+                if (sessionToken.length() < 32 || sessionToken.length() > 8192) {
+                    if (AccountVault.isBucketAccount(account) && attempt + 1 < maxAttempts) {
+                        updateNotification("Switching account…");
+                        AccountBucketClient.Result replaced = AccountBucketClient.reportAndReplaceAccount(
+                            this, account.optString("accountId", ""), "invalid_401", "Invalid stored token");
+                        if (replaced.ok && replaced.account != null) {
+                            account = replaced.account;
+                            continue;
+                        }
+                        if (AccountBucketClient.isPoolUnavailable(replaced)) {
+                            stopConnection(replaced.message != null && !replaced.message.isEmpty()
+                                ? replaced.message : "No shared account available. Sign in with your own Mozilla account.",
+                                replaced.errorCode);
+                            return;
+                        }
+                    }
+                    stopConnection("Sign in to your Mozilla account again.");
+                    return;
+                }
+                if (stopping) return;
+                result = NativeCore.connect(sessionToken, country, routingRules, tunnel.getFd());
+                sessionToken = "";
+                if (result == null || !result.startsWith("ERR:")) break;
+                String rawError = result.substring(4);
+                String reportStatus = AccountBucketClient.classifyEngineError(rawError);
+                if (reportStatus != null
+                    && AccountVault.isBucketAccount(account)
+                    && AccountBucketClient.isConfigured(this)
+                    && attempt + 1 < maxAttempts) {
+                    updateNotification("Switching account…");
+                    AccountBucketClient.Result replaced = AccountBucketClient.reportAndReplaceAccount(
+                        this,
+                        account.optString("accountId", ""),
+                        reportStatus,
+                        AccountBucketClient.stripErrorTag(rawError)
+                    );
+                    if (replaced.ok && replaced.account != null) {
+                        account = replaced.account;
+                        continue;
+                    }
+                    if (AccountBucketClient.isPoolUnavailable(replaced)) {
+                        stopConnection(replaced.message != null && !replaced.message.isEmpty()
+                            ? replaced.message : "No shared account available. Sign in with your own Mozilla account.",
+                            replaced.errorCode);
+                        return;
+                    }
+                }
+                break;
             }
-            if (stopping) return;
-            String result = NativeCore.connect(sessionToken, country, routingRules, tunnel.getFd());
-            sessionToken = "";
             if (result == null || result.startsWith("ERR:")) {
-                String error = result == null ? "The VPN engine did not respond." : result.substring(4);
+                String error = result == null
+                    ? "The VPN engine did not respond."
+                    : AccountBucketClient.stripErrorTag(result.substring(4));
                 stopConnection(error);
                 return;
             }
@@ -216,12 +299,27 @@ public final class FoxholeVpnService extends VpnService {
                 previousTrafficSampleAt = SystemClock.elapsedRealtime();
                 connected = true;
                 starting = false;
+                PENDING_POOL_ERROR.set(null);
                 updateNotification("Connected · " + label);
                 broadcast(label, null, activeIp, activePlace, activeNetwork);
                 main.postDelayed(monitorEngine, 1500);
             });
         } catch (Exception error) {
             stopConnection("Could not start the VPN. Check the connection and try again.");
+        }
+    }
+
+    public int resolveConnectionOwnerUid(int protocol, String localIp, int localPort,
+                                         String remoteIp, int remotePort) {
+        if (Build.VERSION.SDK_INT < 29) return -1;
+        try {
+            ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+            if (connectivity == null) return -1;
+            return connectivity.getConnectionOwnerUid(protocol,
+                new InetSocketAddress(InetAddress.getByName(localIp), localPort),
+                new InetSocketAddress(InetAddress.getByName(remoteIp), remotePort));
+        } catch (Throwable ignored) {
+            return -1;
         }
     }
 
@@ -283,8 +381,12 @@ public final class FoxholeVpnService extends VpnService {
     }
 
     private void stopConnection(String error) {
+        stopConnection(error, null);
+    }
+
+    private void stopConnection(String error, String errorCode) {
         if (Looper.myLooper() != main.getLooper()) {
-            main.post(() -> stopConnection(error));
+            main.post(() -> stopConnection(error, errorCode));
             return;
         }
         if (stopping) return;
@@ -298,7 +400,11 @@ public final class FoxholeVpnService extends VpnService {
         activeCountry = activeCountryCode = activeIp = activePlace = activeNetwork = "";
         activeSinceMillis = 0;
         downloadBytes = uploadBytes = downloadRate = uploadRate = 0;
-        broadcast(null, error, null, null, null);
+        appTraffic = Collections.emptyMap();
+        if (errorCode != null && AccountBucketClient.isPoolUnavailableCode(errorCode)) {
+            setPendingPoolError(errorCode);
+        }
+        broadcast(null, error, null, null, null, errorCode);
         worker.execute(() -> {
             try { NativeCore.disconnect(); } catch (Throwable ignored) {}
             ParcelFileDescriptor active = tunnel;
@@ -328,6 +434,10 @@ public final class FoxholeVpnService extends VpnService {
     }
 
     private void broadcast(String country, String error, String ip, String place, String network) {
+        broadcast(country, error, ip, place, network, null);
+    }
+
+    private void broadcast(String country, String error, String ip, String place, String network, String errorCode) {
         Intent state = new Intent(ACTION_STATE).setPackage(getPackageName());
         android.service.quicksettings.TileService.requestListeningState(this,
             new android.content.ComponentName(this, FoxholeTileService.class));
@@ -335,6 +445,7 @@ public final class FoxholeVpnService extends VpnService {
         if (country != null) state.putExtra(EXTRA_COUNTRY, country);
         if (country != null) state.putExtra(EXTRA_COUNTRY_CODE, activeCountryCode);
         if (error != null) state.putExtra(EXTRA_ERROR, error);
+        if (errorCode != null) state.putExtra(EXTRA_ERROR_CODE, errorCode);
         if (ip != null) state.putExtra("ip", ip);
         if (place != null) state.putExtra("place", place);
         if (network != null) state.putExtra("network", network);
@@ -380,6 +491,18 @@ public final class FoxholeVpnService extends VpnService {
             previousTrafficSampleAt = now;
             downloadBytes = downloaded;
             uploadBytes = uploaded;
+            JSONArray apps = sample.optJSONArray("apps");
+            Map<Integer, long[]> snapshot = new HashMap<>();
+            if (apps != null) {
+                for (int i = 0; i < apps.length(); i++) {
+                    JSONObject app = apps.optJSONObject(i);
+                    if (app == null) continue;
+                    int uid = app.optInt("uid", -1);
+                    if (uid < 0) continue;
+                    snapshot.put(uid, new long[]{app.optLong("sent"), app.optLong("received")});
+                }
+            }
+            appTraffic = Collections.unmodifiableMap(snapshot);
             broadcast(activeCountry, null, activeIp, activePlace, activeNetwork);
         } catch (Exception ignored) {}
     }
@@ -391,6 +514,7 @@ public final class FoxholeVpnService extends VpnService {
 
     @Override public void onDestroy() {
         stopConnection(null);
+        try { NativeCore.setUidResolver(null); } catch (Throwable ignored) {}
         worker.shutdown();
         super.onDestroy();
     }

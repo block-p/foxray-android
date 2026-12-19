@@ -12,6 +12,7 @@ final class NativeCore {
     static native String disconnect();
     static native String status();
     static native String traffic();
+    static native void setUidResolver(Object service);
     static native String refreshIp();
     static void configureRegionCache(android.content.Context context) {
         setRegionCache(new java.io.File(context.getFilesDir(), "vpn-regions.json").getAbsolutePath());
@@ -22,6 +23,5 @@ final class NativeCore {
     static native void beginRegionRefresh(long requestId);
     static native void cancelRegionRefresh(long requestId);
     static native String regions(long requestId);
-    static native String pingLocations();
     static native String verifyFxASession(String sessionToken);
 }

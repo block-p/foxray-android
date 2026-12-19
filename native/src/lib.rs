@@ -21,13 +21,15 @@ mod udp;
 
 use account::FirefoxAccount;
 use jni::{
-    EnvUnowned,
-    objects::{JClass, JString},
+    EnvUnowned, JValue, jni_sig, jni_str,
+    objects::{JClass, JObject, JString},
+    refs::{Global, Reference},
+    vm::JavaVM,
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -49,8 +51,71 @@ static START_CANCEL: Mutex<Option<CancellationToken>> = Mutex::new(None);
 static REGION_REFRESH: Mutex<Option<(i64, CancellationToken)>> = Mutex::new(None);
 static STARTING: AtomicBool = AtomicBool::new(false);
 
+struct UidCallback {
+    vm: JavaVM,
+    service: Global<JObject<'static>>,
+}
+
+static UID_CALLBACK: OnceLock<Mutex<Option<UidCallback>>> = OnceLock::new();
+
 fn session() -> &'static Mutex<Option<Session>> {
     SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn uid_callback() -> &'static Mutex<Option<UidCallback>> {
+    UID_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+fn resolve_owner_uid(protocol: u8, src: SocketAddr, dst: SocketAddr) -> Option<i32> {
+    let guard = uid_callback().lock().ok()?;
+    let callback = guard.as_ref()?;
+    let mut resolved = None;
+    let outcome = callback
+        .vm
+        .attach_current_thread(|env| -> jni::errors::Result<()> {
+            let local = env.new_string(src.ip().to_string())?;
+            let remote = env.new_string(dst.ip().to_string())?;
+            let value = env.call_method(
+                &callback.service,
+                jni_str!("resolveConnectionOwnerUid"),
+                jni_sig!("(ILjava/lang/String;ILjava/lang/String;I)I"),
+                &[
+                    JValue::Int(i32::from(protocol)),
+                    JValue::Object(&local),
+                    JValue::Int(i32::from(src.port())),
+                    JValue::Object(&remote),
+                    JValue::Int(i32::from(dst.port())),
+                ],
+            )?;
+            resolved = Some(value.i()?);
+            Ok(())
+        });
+    match outcome {
+        Ok(()) => resolved,
+        Err(_) => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_foxholers_app_NativeCore_setUidResolver<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    service: JObject<'local>,
+) {
+    unowned
+        .with_env(|env| -> jni::errors::Result<()> {
+            let vm = env.get_java_vm()?;
+            let service = env.new_global_ref(&service)?;
+            if let Ok(mut slot) = uid_callback().lock() {
+                *slot = if service.is_null() {
+                    None
+                } else {
+                    Some(UidCallback { vm, service })
+                };
+            }
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
 }
 
 #[unsafe(no_mangle)]
@@ -139,14 +204,28 @@ pub extern "system" fn Java_org_foxholers_app_NativeCore_traffic<'local>(
             .ok()
             .and_then(|guard| {
                 guard.as_ref().map(|session| {
+                    let apps = session
+                        .proxy
+                        .traffic
+                        .app_snapshot()
+                        .into_iter()
+                        .map(|(uid, sent, received)| {
+                            serde_json::json!({
+                                "uid": uid,
+                                "sent": sent,
+                                "received": received,
+                            })
+                        })
+                        .collect::<Vec<_>>();
                     serde_json::json!({
                         "received": session.proxy.traffic.received.load(Ordering::Relaxed),
                         "sent": session.proxy.traffic.sent.load(Ordering::Relaxed),
+                        "apps": apps,
                     })
                     .to_string()
                 })
             })
-            .unwrap_or_else(|| "{\"received\":0,\"sent\":0}".into());
+            .unwrap_or_else(|| "{\"received\":0,\"sent\":0,\"apps\":[]}".into());
         env.new_string(value)
     });
     outcome.resolve::<jni::errors::LogErrorAndDefault>()
@@ -177,16 +256,6 @@ pub extern "system" fn Java_org_foxholers_app_NativeCore_refreshIp<'local>(
         };
         env.new_string(result)
     });
-    outcome.resolve::<jni::errors::LogErrorAndDefault>()
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_foxholers_app_NativeCore_pingLocations<'local>(
-    mut unowned: EnvUnowned<'local>,
-    _class: JClass<'local>,
-) -> JString<'local> {
-    let outcome =
-        unowned.with_env(|env| -> jni::errors::Result<_> { env.new_string(ping_locations()) });
     outcome.resolve::<jni::errors::LogErrorAndDefault>()
 }
 
@@ -338,8 +407,11 @@ pub extern "system" fn Java_org_foxholers_app_NativeCore_verifyFxASession<'local
 }
 
 fn connect(token: String, country: String, routing_rules: String, tun_fd: i32) -> String {
-    if tun_fd < 0 || !auth::valid_android_auth_token(&token) {
-        return "ERR:Mozilla sign-in needs to be completed again.".into();
+    if tun_fd < 0 {
+        return "ERR:Invalid VPN tunnel descriptor.".into();
+    }
+    if !auth::valid_android_auth_token(&token) {
+        return "ERR:[AUTH_INVALID] Mozilla sign-in needs to be completed again.".into();
     }
     if STARTING.swap(true, Ordering::AcqRel) {
         return "ERR:VPN is already starting.".into();
@@ -441,6 +513,8 @@ fn connect_inner(
         rules,
         false,
     )?;
+    let resolver: proxy::UidResolver = Arc::new(resolve_owner_uid);
+    vpn_proxy.traffic.set_resolver(resolver);
     start_checkpoint()?;
     let ip = vpn_proxy
         .initial_ip
@@ -466,7 +540,8 @@ fn connect_inner(
         .name("foxhole-android-tunnel".into())
         .spawn(move || {
             let mut args = Args::default();
-            args.proxy = match format!("socks5://{local}").as_str().try_into() {
+            let proxy_url = format!("socks5://foxray+info:foxray@{local}");
+            args.proxy = match proxy_url.as_str().try_into() {
                 Ok(proxy) => proxy,
                 Err(_) => {
                     if let Ok(mut error) = worker_failed.lock() {
@@ -529,50 +604,6 @@ fn connect_inner(
         "network": network
     })
     .to_string())
-}
-
-fn ping_locations() -> String {
-    let Ok(countries) = read_countries().or_else(|_| refresh_countries()) else {
-        return "[]".into();
-    };
-    let mut endpoints = Vec::new();
-    let mut owners = Vec::new();
-    for country in &countries {
-        for server in country
-            .servers
-            .iter()
-            .filter(|server| !server.quarantined && server.hostname.ends_with(".fastly-masque.net"))
-            .take(2)
-        {
-            endpoints.push((server.hostname.clone(), server.port, None));
-            owners.push(country.code.clone());
-        }
-    }
-    let results = network::rank_endpoints(endpoints);
-    let mut best = std::collections::HashMap::<String, u128>::new();
-    for (index, elapsed) in results {
-        if let Some(code) = owners.get(index) {
-            best.entry(code.clone()).or_insert(elapsed.as_millis());
-        }
-    }
-    let mut ranked = countries
-        .into_iter()
-        .filter_map(|country| best.get(&country.code).map(|ms| (country, *ms)))
-        .collect::<Vec<_>>();
-    ranked.sort_by_key(|(_, ms)| *ms);
-    serde_json::Value::Array(
-        ranked
-            .into_iter()
-            .map(|(country, ms)| {
-                serde_json::json!({
-                    "code": country.code,
-                    "name": country.name,
-                    "ping": ms
-                })
-            })
-            .collect(),
-    )
-    .to_string()
 }
 
 fn disconnect() -> String {

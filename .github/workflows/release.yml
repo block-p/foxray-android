@@ -41,6 +41,7 @@ jobs:
           FOXHOLE_KEYSTORE_PASSWORD: ${{ secrets.FOXHOLE_KEYSTORE_PASSWORD }}
           FOXHOLE_KEY_ALIAS: ${{ secrets.FOXHOLE_KEY_ALIAS }}
           FOXHOLE_KEY_PASSWORD: ${{ secrets.FOXHOLE_KEY_PASSWORD }}
+          FOXHOLE_BUCKET_API_URL: https://foxray-account-bucket.psi-13-272.workers.dev
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           v="${GITHUB_REF_NAME#v}"

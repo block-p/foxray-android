@@ -1,5 +1,6 @@
 // SOCKS5 UDP relay with HTTP/2 CONNECT-UDP to the Firefox VPN peer.
-use crate::{proxy::Upstream, routing::Path};
+use crate::proxy::{AppTraffic, Upstream};
+use crate::routing::Path;
 use bytes::{Buf, Bytes, BytesMut};
 use std::{
     collections::HashMap,
@@ -32,6 +33,7 @@ pub async fn associate(
     client: &mut TcpStream,
     upstream: Arc<Upstream>,
     requested_port: u16,
+    app: Option<Arc<AppTraffic>>,
 ) -> io::Result<()> {
     let relay = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     let port = relay.local_addr()?.port().to_be_bytes();
@@ -77,12 +79,13 @@ pub async fn associate(
                     let relay = relay.clone();
                     let upstream = upstream.clone();
                     let prefix = input[..split].to_vec();
+                    let app = app.clone();
                     let task = tasks.spawn(async move {
                         let _permit = permit;
                         let reply = Reply { relay, peer: from, prefix };
                         let _ = match path {
                             Path::Direct => direct_flow(&host, port, receiver, reply).await,
-                            Path::Vpn => vpn_flow(&upstream, &host, port, receiver, reply).await,
+                            Path::Vpn => vpn_flow(&upstream, &host, port, receiver, reply, app).await,
                             Path::Block => unreachable!(),
                         };
                     });
@@ -242,6 +245,7 @@ async fn vpn_flow(
     port: u16,
     mut packets: mpsc::Receiver<Bytes>,
     reply: Reply,
+    app: Option<Arc<AppTraffic>>,
 ) -> io::Result<()> {
     let (_driver, mut send, mut recv) = match timeout(TIMEOUT, open(upstream, host, port)).await {
         Ok(result) => result?,
@@ -272,7 +276,12 @@ async fn vpn_flow(
                     .map_err(io::Error::other)?.min(pending.len());
                 if size != 0 {
                     send.send_data(pending.split_to(size), false).map_err(io::Error::other)?;
-                    if pending.is_empty() { upstream.traffic.sent.fetch_add(payload_len as u64, Ordering::Relaxed); }
+                    if pending.is_empty() {
+                        upstream.traffic.sent.fetch_add(payload_len as u64, Ordering::Relaxed);
+                        if let Some(app) = &app {
+                            app.sent.fetch_add(payload_len as u64, Ordering::Relaxed);
+                        }
+                    }
                 }
             },
             item = recv.data() => {
@@ -284,6 +293,9 @@ async fn vpn_flow(
                     if let Some(data) = datagram {
                         reply.send(data).await?;
                         upstream.traffic.received.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        if let Some(app) = &app {
+                            app.received.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        }
                     }
                     incoming.advance(used);
                 }

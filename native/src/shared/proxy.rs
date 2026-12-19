@@ -1,11 +1,12 @@
 use crate::routing::{Path, Rules};
 use crate::{account::FirefoxAccount, auth, guardian::Pass, network, serverlist::Server};
 use std::{
+    collections::HashMap,
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -25,12 +26,67 @@ use tokio_rustls::{
 use zeroize::Zeroizing;
 
 #[derive(Default)]
+pub struct AppTraffic {
+    pub sent: AtomicU64,
+    pub received: AtomicU64,
+}
+
+pub type UidResolver = Arc<dyn Fn(u8, SocketAddr, SocketAddr) -> Option<i32> + Send + Sync>;
+
+#[derive(Default)]
 pub struct Traffic {
     pub received: AtomicU64,
     pub sent: AtomicU64,
+    apps: Mutex<HashMap<i32, Arc<AppTraffic>>>,
+    resolver: RwLock<Option<UidResolver>>,
     pub(crate) udp_queue_drops: AtomicU64,
     pub(crate) udp_timeouts: AtomicU64,
     pub(crate) udp_rejections: AtomicU64,
+}
+
+impl Traffic {
+    pub fn set_resolver(&self, resolver: UidResolver) {
+        if let Ok(mut slot) = self.resolver.write() {
+            *slot = Some(resolver);
+        }
+    }
+
+    pub fn flow_traffic(
+        &self,
+        protocol: u8,
+        src: SocketAddr,
+        dst: SocketAddr,
+    ) -> Option<Arc<AppTraffic>> {
+        let resolver = self.resolver.read().ok().and_then(|slot| slot.clone())?;
+        let uid = resolver(protocol, src, dst)?;
+        if uid < 0 {
+            return None;
+        }
+        let mut apps = self.apps.lock().ok()?;
+        Some(
+            apps.entry(uid)
+                .or_insert_with(|| Arc::new(AppTraffic::default()))
+                .clone(),
+        )
+    }
+
+    pub fn app_snapshot(&self) -> Vec<(i32, u64, u64)> {
+        let Ok(apps) = self.apps.lock() else {
+            return Vec::new();
+        };
+        let mut snapshot = apps
+            .iter()
+            .map(|(uid, app)| {
+                (
+                    *uid,
+                    app.sent.load(Ordering::Relaxed),
+                    app.received.load(Ordering::Relaxed),
+                )
+            })
+            .collect::<Vec<_>>();
+        snapshot.sort_unstable_by_key(|(uid, _, _)| *uid);
+        snapshot
+    }
 }
 
 pub const DEFAULT_LOCAL_IP: &str = "127.0.0.1";
@@ -395,17 +451,23 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
     let first = tokio::time::timeout(Duration::from_secs(15), client.read_u8()).await??;
     let socks = first == 5;
     let socks_target = if socks {
-        let (command, authority, port) =
+        let request =
             tokio::time::timeout(Duration::from_secs(15), socks_request(&mut client)).await??;
-        if command == 3 {
-            return crate::udp::associate(&mut client, upstream, port).await;
+        let command_protocol = if request.command == 3 { 17 } else { 6 };
+        let app_traffic = request.identity.and_then(|(protocol, src, dst)| {
+            (protocol == command_protocol)
+                .then(|| upstream.traffic.flow_traffic(protocol, src, dst))
+                .flatten()
+        });
+        if request.command == 3 {
+            return crate::udp::associate(&mut client, upstream, request.port, app_traffic).await;
         }
-        Some(authority)
+        Some((request.authority, app_traffic))
     } else {
         None
     };
-    let remote = tokio::time::timeout(Duration::from_secs(15), async {
-        let authority = if let Some(target) = socks_target {
+    let (remote, app_traffic) = tokio::time::timeout(Duration::from_secs(15), async {
+        let (authority, app_traffic) = if let Some(target) = socks_target {
             target
         } else {
             let head = read_headers(&mut client, vec![first]).await?;
@@ -421,7 +483,7 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
                     .await?;
                 return Err(io::Error::other("Only HTTP CONNECT is supported"));
             }
-            fields.next().unwrap_or_default().to_owned()
+            (fields.next().unwrap_or_default().to_owned(), None)
         };
         let result = open_route(&upstream, &authority).await;
         if socks {
@@ -443,30 +505,45 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
             };
             client.write_all(reply).await?;
         }
-        result
+        Ok::<_, io::Error>((result, app_traffic))
     })
     .await??;
+    let remote = remote?;
     match remote {
         RouteStream::Direct(mut remote) => {
             tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
         }
         RouteStream::Vpn(mut remote) => {
-            let mut client = Counted(client, &upstream.traffic);
+            let mut client = Counted(client, &upstream.traffic, app_traffic);
             tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
         }
     }
     Ok(())
 }
 
-async fn socks_request(client: &mut TcpStream) -> io::Result<(u8, String, u16)> {
+struct SocksRequest {
+    command: u8,
+    authority: String,
+    port: u16,
+    identity: Option<(u8, SocketAddr, SocketAddr)>,
+}
+
+async fn socks_request(client: &mut TcpStream) -> io::Result<SocksRequest> {
     let count = client.read_u8().await?;
     let mut methods = vec![0; count.into()];
     client.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
+    let use_auth = methods.contains(&2);
+    if !use_auth && !methods.contains(&0) {
         client.write_all(&[5, 255]).await?;
         return Err(io::Error::other("Unsupported SOCKS authentication"));
     }
-    client.write_all(&[5, 0]).await?;
+    client.write_all(&[5, if use_auth { 2 } else { 0 }]).await?;
+    let identity = if use_auth {
+        let username = read_socks_auth(client).await?;
+        parse_flow_identity(&username)
+    } else {
+        None
+    };
     let mut header = [0; 4];
     client.read_exact(&mut header).await?;
     if header[0] != 5 || !matches!(header[1], 1 | 3) || header[2] != 0 {
@@ -484,7 +561,47 @@ async fn socks_request(client: &mut TcpStream) -> io::Result<(u8, String, u16)> 
         _ => return Err(io::Error::other("Unsupported address type")),
     };
     let port = client.read_u16().await?;
-    Ok((header[1], format!("{host}:{port}"), port))
+    Ok(SocksRequest {
+        command: header[1],
+        authority: format!("{host}:{port}"),
+        port,
+        identity,
+    })
+}
+
+async fn read_socks_auth(client: &mut TcpStream) -> io::Result<String> {
+    let version = client.read_u8().await?;
+    if version != 1 {
+        client.write_all(&[1, 1]).await?;
+        return Err(io::Error::other("Unsupported SOCKS auth version"));
+    }
+    let username_len = client.read_u8().await? as usize;
+    let mut username = vec![0; username_len];
+    client.read_exact(&mut username).await?;
+    let password_len = client.read_u8().await? as usize;
+    let mut password = vec![0; password_len];
+    client.read_exact(&mut password).await?;
+    client.write_all(&[1, 0]).await?;
+    String::from_utf8(username).map_err(io::Error::other)
+}
+
+fn parse_flow_identity(username: &str) -> Option<(u8, SocketAddr, SocketAddr)> {
+    let mut parts = username.rsplitn(6, '|');
+    let dst_port: u16 = parts.next()?.parse().ok()?;
+    let dst_ip: IpAddr = parts.next()?.parse().ok()?;
+    let src_port: u16 = parts.next()?.parse().ok()?;
+    let src_ip: IpAddr = parts.next()?.parse().ok()?;
+    let protocol = match parts.next()? {
+        "tcp" => 6,
+        "udp" => 17,
+        _ => return None,
+    };
+    parts.next()?;
+    Some((
+        protocol,
+        SocketAddr::new(src_ip, src_port),
+        SocketAddr::new(dst_ip, dst_port),
+    ))
 }
 
 async fn read_headers(
@@ -571,7 +688,7 @@ async fn connect(
     Ok(remote)
 }
 
-struct Counted<'a>(TcpStream, &'a Traffic);
+struct Counted<'a>(TcpStream, &'a Traffic, Option<Arc<AppTraffic>>);
 impl AsyncRead for Counted<'_> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -580,9 +697,11 @@ impl AsyncRead for Counted<'_> {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.0).poll_read(cx, buf);
-        self.1
-            .sent
-            .fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+        let bytes = (buf.filled().len() - before) as u64;
+        self.1.sent.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(app) = &self.2 {
+            app.sent.fetch_add(bytes, Ordering::Relaxed);
+        }
         result
     }
 }
@@ -595,6 +714,9 @@ impl AsyncWrite for Counted<'_> {
         let result = Pin::new(&mut self.0).poll_write(cx, bytes);
         if let Poll::Ready(Ok(n)) = result {
             self.1.received.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(app) = &self.2 {
+                app.received.fetch_add(n as u64, Ordering::Relaxed);
+            }
         }
         result
     }

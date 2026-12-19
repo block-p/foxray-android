@@ -1945,8 +1945,6 @@ dependencies = [
 [[package]]
 name = "tun2proxy"
 version = "0.8.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62fe12ec15b4555ef3068d1082e5fab7d366bd65ba59127990cb917ed5a1f2e0"
 dependencies = [
  "android_logger",
  "async-trait",
